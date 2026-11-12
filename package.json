@@ -17,16 +17,15 @@
   "scripts": {
     "start": "electron .",
     "build": "electron-builder",
-    "build:mac": "electron-builder --mac",
-    "build:mac:arm64": "electron-builder --mac --arm64",
-    "build:mac:x64": "electron-builder --mac --x64",
-    "build:mac:universal": "electron-builder --mac --universal",
-    "build:win": "electron-builder --win",
-    "build:win:portable": "electron-builder --win portable",
-    "build:linux": "electron-builder --linux",
-    "build:linux:appimage": "electron-builder --linux AppImage",
-    "build:linux:deb": "electron-builder --linux deb",
-    "build:all": "electron-builder -mwl",
+    "build:mac": "node scripts/prepare-python.js darwin arm64 && electron-builder --mac",
+    "build:mac:arm64": "node scripts/prepare-python.js darwin arm64 && electron-builder --mac --arm64",
+    "build:mac:x64": "node scripts/prepare-python.js darwin x64 && electron-builder --mac --x64",
+    "build:win": "node scripts/prepare-python.js win32 x64 && electron-builder --win",
+    "build:win:x64": "node scripts/prepare-python.js win32 x64 && electron-builder --win --x64",
+    "build:win:arm64": "node scripts/prepare-python.js win32 arm64 && electron-builder --win --arm64",
+    "build:linux": "node scripts/prepare-python.js linux x64 && electron-builder --linux AppImage deb",
+    "build:linux:x64": "node scripts/prepare-python.js linux x64 && electron-builder --linux AppImage deb --x64",
+    "build:linux:arm64": "node scripts/prepare-python.js linux arm64 && electron-builder --linux AppImage deb --arm64",
     "build:assets": "node scripts/build-assets.js",
     "sync:upstream": "node scripts/sync-upstream.js"
   },
@@ -59,6 +58,13 @@
           "!**/*.pyc",
           "!accounts/*.json",
           "!usage/*.jsonl"
+        ]
+      },
+      {
+        "from": "build-resources/python",
+        "to": "python",
+        "filter": [
+          "**/*"
         ]
       }
     ],

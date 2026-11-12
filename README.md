@@ -61,13 +61,32 @@ flowchart TD
 
 ## 📥 快速下载与安装
 
-前往 [Releases 页面](https://github.com/scott20201225/BuddyApiHub/releases) 下载适合你操作系统的安装包：
+前往 [Releases 页面](https://github.com/scott20201225/BuddyApiHub/releases) 下载适合你操作系统的安装包。本软件已**内置便携独立 Python 3.11**，无需在电脑上预装 Python 或 Node.js，真正开箱即用：
 
-| 操作系统 | 安装包格式 | 说明 |
-| :--- | :--- | :--- |
-| **macOS** | `.dmg` / `.zip` | 支持 Apple Silicon (M1/M2/M3/M4) 与 Intel 芯片 |
-| **Windows** | `.exe` (NSIS 安装包 / 便携版) | 推荐 Windows 10/11 x64 |
-| **Linux** | `.AppImage` / `.deb` | 适用于 Ubuntu、Debian、Fedora、Arch 等主流发行版 |
+| 操作系统 | 架构 | 安装包格式 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **macOS** | **Apple Silicon (arm64)** | `.dmg` / `.zip` | 适用于 M1 / M2 / M3 / M4 芯片 Mac |
+| **macOS** | **Intel (x64)** | `.dmg` / `.zip` | 适用于 Intel 处理器的 Mac |
+| **Windows** | **64 位 (x64)** | `.exe` (安装包) / `.zip` | 适用于主流 Windows 10/11 x64 PC |
+| **Windows** | **ARM64 (arm64)** | `.exe` (安装包) / `.zip` | 适用于骁龙等 Windows on ARM 设备 |
+| **Linux** | **x86_64 (x64)** | `.AppImage` / `.deb` | 适用于 Ubuntu/Debian/Fedora 等 x64 系统 |
+| **Linux** | **AArch64 (arm64)** | `.AppImage` / `.deb` | 适用于树莓派、Linux ARM 架构系统 |
+
+### 🍎 macOS 安装与“软件已损坏”解决说明
+
+由于 macOS 版本采用自签名（未申请付费 Apple 开发者证书），首次启动时 macOS Gatekeeper 可能会拦截并提示 **“BuddyApiHub 已损坏，无法打开。你应该将它移到废纸篓”** 或 **“来自未知的开发者”**。
+
+这属于 macOS 对第三方开源无证书应用的通用机制，软件完全安全。请按以下方法一键解除：
+
+1. 打开 macOS **终端**（Terminal）；
+2. 运行以下命令：
+   ```bash
+   sudo xattr -r -d com.apple.quarantine /Applications/BuddyApiHub.app
+   ```
+3. 按回车并输入 Mac 开机密码即可（输入时不显示字符，输完直接回车）；
+4. 重新点击启动 `/Applications/BuddyApiHub.app` 即可正常使用！
+
+> 💡 **提示**：若未将软件拖入系统的 `应用程序`（Applications）文件夹，在终端中输入 `sudo xattr -r -d com.apple.quarantine `（注意最后保留一个空格），然后直接将 `BuddyApiHub.app` 图标拖拽进终端窗口后回车即可。
 
 ---
 
