@@ -35,18 +35,30 @@ class BackendManager {
   ensureCoreInitialized() {
     fs.mkdirSync(this.activeCoreDir, { recursive: true });
     const activeProxy = path.join(this.activeCoreDir, 'wb_proxy.py');
-    if (!fs.existsSync(activeProxy)) {
+    const versionFile = path.join(this.activeCoreDir, 'version.json');
+    const bundledVersionFile = path.join(this.bundledBackendDir, 'version.json');
+
+    let shouldSeed = false;
+    if (!fs.existsSync(activeProxy) || !fs.existsSync(versionFile)) {
+      shouldSeed = true;
+    } else if (fs.existsSync(bundledVersionFile)) {
+      try {
+        const bundledData = JSON.parse(fs.readFileSync(bundledVersionFile, 'utf8'));
+        const activeData = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+        if (bundledData.version && bundledData.version !== activeData.version) {
+          console.log(`[BackendManager] Bundled baseline (${bundledData.version}) differs from active (${activeData.version}). Resetting to bundled baseline.`);
+          shouldSeed = true;
+        }
+      } catch (e) {
+        shouldSeed = true;
+      }
+    }
+
+    if (shouldSeed) {
       console.log(`[BackendManager] Initializing user core at: ${this.activeCoreDir}`);
       this.copyDirSync(this.bundledBackendDir, this.activeCoreDir);
-      const versionFile = path.join(this.activeCoreDir, 'version.json');
-      if (!fs.existsSync(versionFile)) {
-        try {
-          fs.writeFileSync(versionFile, JSON.stringify({
-            version: 'v2.1.1',
-            installedAt: new Date().toISOString(),
-            source: 'bundled'
-          }, null, 2), 'utf8');
-        } catch (e) {}
+      if (fs.existsSync(bundledVersionFile)) {
+        fs.copyFileSync(bundledVersionFile, versionFile);
       }
     }
   }
