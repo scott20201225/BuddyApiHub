@@ -14,13 +14,62 @@ class TrayManager {
     this.assetsDir = path.join(__dirname, '..', '..', 'assets');
     this.menuAssetsDir = path.join(this.assetsDir, 'menu');
     this.isMac = process.platform === 'darwin';
+    this.trayIconPath = path.join(this.assetsDir, 'tray-icon.svg');
+    this._menuIconCache = {};
+  }
 
-    // On macOS, use Template image so system adapts to dark/light theme automatically
-    const trayIconFileName = this.isMac ? 'tray-iconTemplate.png' : 'tray-icon.png';
-    this.trayIconPath = path.join(this.assetsDir, trayIconFileName);
+  getTrayIcon() {
+    const svgPath = path.join(this.assetsDir, 'tray-icon.svg');
+    if (fs.existsSync(svgPath)) {
+      try {
+        const { Resvg } = require('@resvg/resvg-js');
+        const svg = fs.readFileSync(svgPath, 'utf8');
+        const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: 44 } });
+        const pngBuffer = resvg.render().asPng();
+        const img = nativeImage.createFromBuffer(pngBuffer, { scaleFactor: 2.0 });
+        if (this.isMac) {
+          img.setTemplateImage(true);
+        }
+        return img;
+      } catch (e) {
+        console.error('Failed to render tray-icon.svg:', e);
+      }
+    }
+    const fallbackPath = path.join(this.assetsDir, this.isMac ? 'tray-iconTemplate.png' : 'tray-icon.png');
+    if (fs.existsSync(fallbackPath)) {
+      const img = nativeImage.createFromPath(fallbackPath);
+      if (this.isMac) {
+        img.setTemplateImage(true);
+      }
+      return img;
+    }
+    return nativeImage.createEmpty();
   }
 
   getMenuIcon(name) {
+    if (this._menuIconCache[name]) {
+      return this._menuIconCache[name];
+    }
+
+    const svgPath = path.join(this.menuAssetsDir, `${name}.svg`);
+    if (fs.existsSync(svgPath)) {
+      try {
+        const { Resvg } = require('@resvg/resvg-js');
+        const svg = fs.readFileSync(svgPath, 'utf8');
+        // Render at 44px for Retina 2x sharpness inside a 22x22 pt menu row
+        const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: 44 } });
+        const pngBuffer = resvg.render().asPng();
+        const img = nativeImage.createFromBuffer(pngBuffer, { scaleFactor: 2.0 });
+        if (this.isMac) {
+          img.setTemplateImage(true);
+        }
+        this._menuIconCache[name] = img;
+        return img;
+      } catch (e) {
+        console.error(`Failed to render menu svg ${name}.svg:`, e);
+      }
+    }
+
     const iconFileName = this.isMac ? `${name}Template.png` : `${name}.png`;
     const fullPath = path.join(this.menuAssetsDir, iconFileName);
     if (fs.existsSync(fullPath)) {
@@ -28,16 +77,14 @@ class TrayManager {
       if (this.isMac) {
         img.setTemplateImage(true);
       }
+      this._menuIconCache[name] = img;
       return img;
     }
     return null;
   }
 
   setup() {
-    let trayImage = nativeImage.createFromPath(this.trayIconPath);
-    if (this.isMac) {
-      trayImage.setTemplateImage(true);
-    }
+    const trayImage = this.getTrayIcon();
     this.tray = new Tray(trayImage);
     this.tray.setToolTip('BuddyApiHub - WorkBuddy API Gateway');
 
