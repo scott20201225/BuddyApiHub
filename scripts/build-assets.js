@@ -51,45 +51,46 @@ def draw_tray(draw, s, w, h):
     for nx, ny in nodes:
         draw.ellipse([nx - r_n, ny - r_n, nx + r_n, ny + r_n], fill=(0, 0, 0, 255))
 
-# 2. Bold, clearly visible Menu Icons (16x16 @1x, 32x32 @2x) - Optical uniform size matching dashboard
+# 2. Large, prominent Menu Icons (20x20 @1x, 40x40 @2x) - Same visual height (~18-20px) as Chinese text!
 def draw_dashboard(draw, s, w, h):
-    draw.rounded_rectangle([1.5*s, 2*s, 14.5*s, 14*s], radius=int(2*s), outline=(0,0,0,255), width=int(1.6*s))
-    draw.line([1.5*s, 5.2*s, 14.5*s, 5.2*s], fill=(0,0,0,255), width=int(1.5*s))
-    draw.ellipse([3.5*s, 3.2*s, 4.8*s, 4.5*s], fill=(0,0,0,255))
-    draw.ellipse([6.0*s, 3.2*s, 7.3*s, 4.5*s], fill=(0,0,0,255))
+    draw.rounded_rectangle([1.5*s, 2*s, 18.5*s, 18*s], radius=int(2.5*s), outline=(0,0,0,255), width=int(2.0*s))
+    draw.line([1.5*s, 6.5*s, 18.5*s, 6.5*s], fill=(0,0,0,255), width=int(1.8*s))
+    draw.ellipse([3.8*s, 3.8*s, 5.5*s, 5.5*s], fill=(0,0,0,255))
+    draw.ellipse([7.0*s, 3.8*s, 8.7*s, 5.5*s], fill=(0,0,0,255))
+    draw.ellipse([10.2*s, 3.8*s, 11.9*s, 5.5*s], fill=(0,0,0,255))
 
 def draw_copy(draw, s, w, h):
-    draw.rounded_rectangle([4.5*s, 4.5*s, 14.5*s, 14.5*s], radius=int(1.8*s), outline=(0,0,0,255), width=int(1.6*s))
-    draw.line([1.5*s, 11.5*s, 1.5*s, 3.2*s], fill=(0,0,0,255), width=int(1.6*s))
-    draw.arc([1.5*s, 1.5*s, 4.5*s, 4.5*s], start=180, end=270, fill=(0,0,0,255), width=int(1.6*s))
-    draw.line([3*s, 1.5*s, 11.5*s, 1.5*s], fill=(0,0,0,255), width=int(1.6*s))
-    draw.line([11.5*s, 1.5*s, 11.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.rounded_rectangle([5.5*s, 5.5*s, 18.5*s, 18.5*s], radius=int(2.2*s), outline=(0,0,0,255), width=int(2.0*s))
+    draw.line([1.5*s, 14.5*s, 1.5*s, 3.8*s], fill=(0,0,0,255), width=int(2.0*s))
+    draw.arc([1.5*s, 1.5*s, 5.5*s, 5.5*s], start=180, end=270, fill=(0,0,0,255), width=int(2.0*s))
+    draw.line([3.5*s, 1.5*s, 14.5*s, 1.5*s], fill=(0,0,0,255), width=int(2.0*s))
+    draw.line([14.5*s, 1.5*s, 14.5*s, 5.5*s], fill=(0,0,0,255), width=int(2.0*s))
 
 def draw_browser(draw, s, w, h):
     cx, cy = w/2, h/2
-    r = 6.2 * s
-    draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=(0,0,0,255), width=int(1.6*s))
-    draw.line([cx-r, cy, cx+r, cy], fill=(0,0,0,255), width=int(1.5*s))
-    draw.ellipse([cx - 3.2*s, cy-r, cx + 3.2*s, cy+r], outline=(0,0,0,255), width=int(1.5*s))
+    r = 8.2 * s
+    draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=(0,0,0,255), width=int(2.0*s))
+    draw.line([cx-r, cy, cx+r, cy], fill=(0,0,0,255), width=int(1.8*s))
+    draw.ellipse([cx - 4.2*s, cy-r, cx + 4.2*s, cy+r], outline=(0,0,0,255), width=int(1.8*s))
 
 def draw_folder(draw, s, w, h):
-    draw.rounded_rectangle([1.5*s, 4.5*s, 14.5*s, 14*s], radius=int(1.8*s), outline=(0,0,0,255), width=int(1.6*s))
-    draw.line([1.5*s, 4.5*s, 5.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
-    draw.line([5.5*s, 4.5*s, 7.0*s, 2.2*s], fill=(0,0,0,255), width=int(1.6*s))
-    draw.line([7.0*s, 2.2*s, 11.5*s, 2.2*s], fill=(0,0,0,255), width=int(1.6*s))
-    draw.line([11.5*s, 2.2*s, 12.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.rounded_rectangle([1.5*s, 5.5*s, 18.5*s, 18*s], radius=int(2.2*s), outline=(0,0,0,255), width=int(2.0*s))
+    draw.line([1.5*s, 5.5*s, 6.5*s, 5.5*s], fill=(0,0,0,255), width=int(2.0*s))
+    draw.line([6.5*s, 5.5*s, 8.2*s, 2.5*s], fill=(0,0,0,255), width=int(2.0*s))
+    draw.line([8.2*s, 2.5*s, 14.5*s, 2.5*s], fill=(0,0,0,255), width=int(2.0*s))
+    draw.line([14.5*s, 2.5*s, 15.8*s, 5.5*s], fill=(0,0,0,255), width=int(2.0*s))
 
 def draw_restart(draw, s, w, h):
     cx, cy = w/2, h/2
-    r = 5.8 * s
-    draw.arc([cx-r, cy-r, cx+r, cy+r], start=40, end=330, fill=(0,0,0,255), width=int(1.8*s))
-    draw.polygon([(cx+3.8*s, cy-6.8*s), (cx+8.2*s, cy-6.8*s), (cx+6.0*s, cy-2.2*s)], fill=(0,0,0,255))
+    r = 7.6 * s
+    draw.arc([cx-r, cy-r, cx+r, cy+r], start=35, end=325, fill=(0,0,0,255), width=int(2.2*s))
+    draw.polygon([(cx+4.8*s, cy-8.8*s), (cx+10.5*s, cy-8.8*s), (cx+7.6*s, cy-3.0*s)], fill=(0,0,0,255))
 
 def draw_quit(draw, s, w, h):
-    cx, cy = w/2, h/2 + 0.8*s
-    draw.line([cx, 1.5*s, cx, 8.0*s], fill=(0,0,0,255), width=int(1.8*s))
-    r = 6.0 * s
-    draw.arc([cx-r, cy-r, cx+r, cy+r], start=305, end=235, fill=(0,0,0,255), width=int(1.8*s))
+    cx, cy = w/2, h/2 + 1.0*s
+    draw.line([cx, 1.5*s, cx, 9.5*s], fill=(0,0,0,255), width=int(2.2*s))
+    r = 7.8 * s
+    draw.arc([cx-r, cy-r, cx+r, cy+r], start=305, end=235, fill=(0,0,0,255), width=int(2.2*s))
 
 # Save tray template icons
 tray_1x = make_icon(22, draw_tray)
@@ -99,7 +100,7 @@ tray_1x.save(os.path.join(assets_dir, "tray-icon.png"))
 tray_2x.save(os.path.join(assets_dir, "tray-iconTemplate@2x.png"))
 tray_2x.save(os.path.join(assets_dir, "tray-icon@2x.png"))
 
-# Save menu template icons
+# Save menu template icons (20x20 and 40x40 @2x)
 menu_drawers = {
     "dashboard": draw_dashboard,
     "copy": draw_copy,
@@ -109,8 +110,8 @@ menu_drawers = {
     "quit": draw_quit
 }
 for name, fn in menu_drawers.items():
-    m1x = make_icon(16, fn)
-    m2x = make_icon(32, fn)
+    m1x = make_icon(20, fn)
+    m2x = make_icon(40, fn)
     m1x.save(os.path.join(menu_dir, f"{name}Template.png"))
     m1x.save(os.path.join(menu_dir, f"{name}.png"))
     m2x.save(os.path.join(menu_dir, f"{name}Template@2x.png"))
