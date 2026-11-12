@@ -35,7 +35,7 @@
 
 ## 📥 快速下载与安装
 
-前往 [Releases 页面](https://github.com/ScottChengMingFeng/BuddyApiHub/releases) 下载适合你操作系统的安装包：
+前往 [Releases 页面](https://github.com/scott20201225/BuddyApiHub/releases) 下载适合你操作系统的安装包：
 
 | 操作系统 | 安装包格式 | 说明 |
 | :--- | :--- | :--- |

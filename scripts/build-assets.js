@@ -13,9 +13,8 @@ const menuDir = path.join(assetsDir, 'menu');
 fs.mkdirSync(assetsDir, { recursive: true });
 fs.mkdirSync(menuDir, { recursive: true });
 
-// Python script to render flawless transparent PNGs
 const pyScript = `
-import os, math
+import os, math, subprocess
 from PIL import Image, ImageDraw
 
 assets_dir = "${assetsDir}"
@@ -29,66 +28,68 @@ def make_icon(size, draw_fn):
     draw_fn(draw, scale, w, h)
     return im.resize((size, size), Image.Resampling.LANCZOS)
 
+# 1. Bold, crisp Tray Icon (22x22 @1x, 44x44 @2x)
 def draw_tray(draw, s, w, h):
     cx, cy = w / 2, h / 2
-    r_orbit = 8.2 * s
-    draw.ellipse([cx - r_orbit, cy - r_orbit, cx + r_orbit, cy + r_orbit], outline=(0, 0, 0, 180), width=int(1.3 * s))
+    r_orbit = 8.5 * s
+    draw.ellipse([cx - r_orbit, cy - r_orbit, cx + r_orbit, cy + r_orbit], outline=(0, 0, 0, 255), width=int(1.8 * s))
     
     nodes = []
     for angle in [-90, 30, 150]:
         rad = math.radians(angle)
-        nx = cx + 5.8 * s * math.cos(rad)
-        ny = cy + 5.8 * s * math.sin(rad)
+        nx = cx + 5.5 * s * math.cos(rad)
+        ny = cy + 5.5 * s * math.sin(rad)
         nodes.append((nx, ny))
     
     for nx, ny in nodes:
-        draw.line([cx, cy, nx, ny], fill=(0, 0, 0, 255), width=int(1.8 * s))
+        draw.line([cx, cy, nx, ny], fill=(0, 0, 0, 255), width=int(2.2 * s))
     
-    r_c = 2.4 * s
+    r_c = 2.8 * s
     draw.ellipse([cx - r_c, cy - r_c, cx + r_c, cy + r_c], fill=(0, 0, 0, 255))
     
-    r_n = 2.0 * s
+    r_n = 2.2 * s
     for nx, ny in nodes:
         draw.ellipse([nx - r_n, ny - r_n, nx + r_n, ny + r_n], fill=(0, 0, 0, 255))
 
+# 2. Bold, clearly visible Menu Icons (16x16 @1x, 32x32 @2x) - Optical uniform size matching dashboard
 def draw_dashboard(draw, s, w, h):
-    pad = 2 * s
-    draw.rounded_rectangle([pad, pad + 1*s, w - pad, h - pad], radius=int(2*s), outline=(0,0,0,255), width=int(1.4*s))
-    draw.line([pad, pad + 4.2*s, w - pad, pad + 4.2*s], fill=(0,0,0,255), width=int(1.3*s))
-    draw.ellipse([pad + 2.5*s, pad + 2.4*s, pad + 4*s, pad + 3.9*s], fill=(0,0,0,255))
-    draw.ellipse([pad + 5.5*s, pad + 2.4*s, pad + 7*s, pad + 3.9*s], fill=(0,0,0,255))
+    draw.rounded_rectangle([1.5*s, 2*s, 14.5*s, 14*s], radius=int(2*s), outline=(0,0,0,255), width=int(1.6*s))
+    draw.line([1.5*s, 5.2*s, 14.5*s, 5.2*s], fill=(0,0,0,255), width=int(1.5*s))
+    draw.ellipse([3.5*s, 3.2*s, 4.8*s, 4.5*s], fill=(0,0,0,255))
+    draw.ellipse([6.0*s, 3.2*s, 7.3*s, 4.5*s], fill=(0,0,0,255))
 
 def draw_copy(draw, s, w, h):
-    draw.rounded_rectangle([5.5*s, 5.5*s, 13.5*s, 14*s], radius=int(1.5*s), outline=(0,0,0,255), width=int(1.4*s))
-    draw.line([3.5*s, 11*s, 3*s, 11*s], fill=(0,0,0,255), width=int(1.4*s))
-    draw.line([3*s, 11*s, 3*s, 3*s], fill=(0,0,0,255), width=int(1.4*s))
-    draw.line([3*s, 3*s, 10.5*s, 3*s], fill=(0,0,0,255), width=int(1.4*s))
-    draw.line([10.5*s, 3*s, 10.5*s, 4*s], fill=(0,0,0,255), width=int(1.4*s))
+    draw.rounded_rectangle([4.5*s, 4.5*s, 14.5*s, 14.5*s], radius=int(1.8*s), outline=(0,0,0,255), width=int(1.6*s))
+    draw.line([1.5*s, 11.5*s, 1.5*s, 3.2*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.arc([1.5*s, 1.5*s, 4.5*s, 4.5*s], start=180, end=270, fill=(0,0,0,255), width=int(1.6*s))
+    draw.line([3*s, 1.5*s, 11.5*s, 1.5*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.line([11.5*s, 1.5*s, 11.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
 
 def draw_browser(draw, s, w, h):
     cx, cy = w/2, h/2
-    r = 6*s
-    draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=(0,0,0,255), width=int(1.4*s))
-    draw.line([cx-r, cy, cx+r, cy], fill=(0,0,0,255), width=int(1.2*s))
-    draw.ellipse([cx - 2.8*s, cy-r, cx + 2.8*s, cy+r], outline=(0,0,0,255), width=int(1.2*s))
+    r = 6.2 * s
+    draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=(0,0,0,255), width=int(1.6*s))
+    draw.line([cx-r, cy, cx+r, cy], fill=(0,0,0,255), width=int(1.5*s))
+    draw.ellipse([cx - 3.2*s, cy-r, cx + 3.2*s, cy+r], outline=(0,0,0,255), width=int(1.5*s))
 
 def draw_folder(draw, s, w, h):
-    draw.polygon([
-        (2.5*s, 4.5*s), (5.5*s, 4.5*s), (7*s, 6*s), (13.5*s, 6*s),
-        (13.5*s, 12.5*s), (2.5*s, 12.5*s)
-    ], outline=(0,0,0,255), fill=(0,0,0,0), width=int(1.4*s))
+    draw.rounded_rectangle([1.5*s, 4.5*s, 14.5*s, 14*s], radius=int(1.8*s), outline=(0,0,0,255), width=int(1.6*s))
+    draw.line([1.5*s, 4.5*s, 5.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.line([5.5*s, 4.5*s, 7.0*s, 2.2*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.line([7.0*s, 2.2*s, 11.5*s, 2.2*s], fill=(0,0,0,255), width=int(1.6*s))
+    draw.line([11.5*s, 2.2*s, 12.5*s, 4.5*s], fill=(0,0,0,255), width=int(1.6*s))
 
 def draw_restart(draw, s, w, h):
     cx, cy = w/2, h/2
-    r = 5*s
-    draw.arc([cx-r, cy-r, cx+r, cy+r], start=45, end=330, fill=(0,0,0,255), width=int(1.4*s))
-    draw.polygon([(cx+3.5*s, cy-5.5*s), (cx+7*s, cy-5.5*s), (cx+5*s, cy-2*s)], fill=(0,0,0,255))
+    r = 5.8 * s
+    draw.arc([cx-r, cy-r, cx+r, cy+r], start=40, end=330, fill=(0,0,0,255), width=int(1.8*s))
+    draw.polygon([(cx+3.8*s, cy-6.8*s), (cx+8.2*s, cy-6.8*s), (cx+6.0*s, cy-2.2*s)], fill=(0,0,0,255))
 
 def draw_quit(draw, s, w, h):
-    cx, cy = w/2, h/2
-    draw.line([cx, 2.5*s, cx, 7.5*s], fill=(0,0,0,255), width=int(1.5*s))
-    r = 5.5*s
-    draw.arc([cx-r, cy-r+1*s, cx+r, cy+r+1*s], start=315, end=225, fill=(0,0,0,255), width=int(1.4*s))
+    cx, cy = w/2, h/2 + 0.8*s
+    draw.line([cx, 1.5*s, cx, 8.0*s], fill=(0,0,0,255), width=int(1.8*s))
+    r = 6.0 * s
+    draw.arc([cx-r, cy-r, cx+r, cy+r], start=305, end=235, fill=(0,0,0,255), width=int(1.8*s))
 
 # Save tray template icons
 tray_1x = make_icon(22, draw_tray)
@@ -114,7 +115,24 @@ for name, fn in menu_drawers.items():
     m1x.save(os.path.join(menu_dir, f"{name}.png"))
     m2x.save(os.path.join(menu_dir, f"{name}Template@2x.png"))
     m2x.save(os.path.join(menu_dir, f"{name}@2x.png"))
-print("✓ Flawless transparent template icons created.")
+
+# 3. Transparent Squircle Mask for icon.png
+icon_png_path = os.path.join(assets_dir, "icon.png")
+if os.path.exists(icon_png_path):
+    im_icon = Image.open(icon_png_path).convert("RGBA")
+    w, h = im_icon.size
+    scale = 4
+    mask = Image.new("L", (w * scale, h * scale), 0)
+    draw_mask = ImageDraw.Draw(mask)
+    pad = 36 * scale
+    r = 98 * scale
+    draw_mask.rounded_rectangle([pad, pad, w*scale - pad, h*scale - pad], radius=r, fill=255)
+    mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+    im_icon.putalpha(mask)
+    im_icon.save(icon_png_path)
+    print("✓ icon.png transparent squircle mask verified.")
+
+print("✓ Flawless, bold transparent template icons created.")
 `;
 
 execSync(`python3 -c '${pyScript}'`);

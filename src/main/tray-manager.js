@@ -28,7 +28,7 @@ class TrayManager {
       if (this.isMac) {
         img.setTemplateImage(true);
       }
-      return img.resize({ width: 16, height: 16 });
+      return img;
     }
     return null;
   }
