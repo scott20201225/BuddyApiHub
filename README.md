@@ -61,16 +61,16 @@ flowchart TD
 
 ## 📥 快速下载与安装
 
-前往 [Releases 页面](https://github.com/scott20201225/BuddyApiHub/releases) 下载适合你操作系统的安装包。本软件已**内置便携独立 Python 3.11**，无需在电脑上预装 Python 或 Node.js，真正开箱即用：
+前往 [Releases 页面](https://github.com/scott20201225/BuddyApiHub/releases) 下载适合你操作系统的安装包。本软件支持 **3 大主流操作系统平台（macOS、Windows、Linux）**，针对不同芯片架构分别适配。安装包内已**内嵌便携独立 Python 3.11**，无需在电脑上预装 Python 或 Node.js，真正开箱即用：
 
-| 操作系统 | 架构 | 安装包格式 | 说明 |
+| 操作系统平台 | 芯片架构 | 安装包格式 | 适用设备说明 |
 | :--- | :--- | :--- | :--- |
-| **macOS** | **Apple Silicon (arm64)** | `.dmg` / `.zip` | 适用于 M1 / M2 / M3 / M4 芯片 Mac |
-| **macOS** | **Intel (x64)** | `.dmg` / `.zip` | 适用于 Intel 处理器的 Mac |
-| **Windows** | **64 位 (x64)** | `.exe` (安装包) / `.zip` | 适用于主流 Windows 10/11 x64 PC |
-| **Windows** | **ARM64 (arm64)** | `.exe` (安装包) / `.zip` | 适用于骁龙等 Windows on ARM 设备 |
-| **Linux** | **x86_64 (x64)** | `.AppImage` / `.deb` | 适用于 Ubuntu/Debian/Fedora 等 x64 系统 |
-| **Linux** | **AArch64 (arm64)** | `.AppImage` / `.deb` | 适用于树莓派、Linux ARM 架构系统 |
+| **macOS** | **Apple Silicon (`arm64`)** | `.dmg` / `.zip` | 适用于 M1 / M2 / M3 / M4 等芯片 Mac |
+| **macOS** | **Intel (`x64`)** | `.dmg` / `.zip` | 适用于 Intel 处理器的 Mac |
+| **Windows** | **64 位 (`x64`)** | `.exe` (安装包) / `.zip` | 适用于主流 Windows 10/11 x64 PC |
+| **Windows** | **ARM64 (`arm64`)** | `.exe` (安装包) / `.zip` | 适用于骁龙等 Windows on ARM 设备 |
+| **Linux** | **x86_64 (`x64`)** | `.AppImage` / `.deb` | 适用于 Ubuntu/Debian/Fedora 等 x64 系统 |
+| **Linux** | **AArch64 (`arm64`)** | `.AppImage` / `.deb` | 适用于树莓派、Linux ARM 架构系统 |
 
 ### 🍎 macOS 安装与“软件已损坏”解决说明
 

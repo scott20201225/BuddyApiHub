@@ -145,10 +145,10 @@ jobs:
           {
             echo "## BuddyApiHub ${RELEASE_TAG} 全平台正式发布"
             echo
-            echo "### 📦 支持的 6 大主流平台与架构"
+            echo "### 📦 支持 3 大主流操作系统平台（覆盖不同芯片架构）"
             echo "- **macOS**: Apple Silicon (\`arm64\`) / Intel (\`x64\`)"
-            echo "- **Windows**: 64 位 (\`x64\`) / 骁龙 ARM (\`arm64\`)"
-            echo "- **Linux**: x86_64 (\`x64\`) / aarch64 (\`arm64\`) (AppImage & deb)"
+            echo "- **Windows**: 64 位 (\`x64\`) / ARM64 (\`arm64\`)"
+            echo "- **Linux**: x86_64 (\`x64\`) / AArch64 (\`arm64\`) (AppImage & deb)"
             echo
             echo "### 🚀 核心架构与功能特性"
             echo "- **内嵌便携独立 Python 3.11**：无需用户配置或安装 Python / Node.js，真正零依赖、零系统污染、开箱即用。"
