@@ -77,11 +77,26 @@ class WindowManager {
       this.mainWindow.focus();
     });
 
-    // Close button hides window to system tray
+    // Close button hides window to system tray and hides Dock / taskbar icon
     this.mainWindow.on('close', (event) => {
       if (!this.isQuitting) {
         event.preventDefault();
         this.mainWindow.hide();
+        if (process.platform === 'darwin' && app.dock) {
+          app.dock.hide();
+        }
+      }
+    });
+
+    this.mainWindow.on('hide', () => {
+      if (process.platform === 'darwin' && app.dock) {
+        app.dock.hide();
+      }
+    });
+
+    this.mainWindow.on('show', () => {
+      if (process.platform === 'darwin' && app.dock) {
+        app.dock.show();
       }
     });
 
@@ -92,9 +107,21 @@ class WindowManager {
 
   show() {
     if (this.mainWindow) {
+      if (process.platform === 'darwin' && app.dock) {
+        app.dock.show();
+      }
       if (this.mainWindow.isMinimized()) this.mainWindow.restore();
       this.mainWindow.show();
       this.mainWindow.focus();
+    }
+  }
+
+  hide() {
+    if (this.mainWindow) {
+      this.mainWindow.hide();
+      if (process.platform === 'darwin' && app.dock) {
+        app.dock.hide();
+      }
     }
   }
 
@@ -104,7 +131,7 @@ class WindowManager {
       return;
     }
     if (this.mainWindow.isVisible()) {
-      this.mainWindow.hide();
+      this.hide();
     } else {
       this.show();
     }

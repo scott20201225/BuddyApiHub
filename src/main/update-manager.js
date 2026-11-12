@@ -104,6 +104,51 @@ class UpdateManager {
   }
 
   /**
+   * Cross-platform safe directory swap with retry (handles Windows file locks & EBUSY).
+   */
+  async safeSwapCoreDirs(stagingContentDir, targetCoreDir, backupDir) {
+    // 1. Clean old backup
+    fs.rmSync(backupDir, { recursive: true, force: true });
+
+    // 2. Backup targetCoreDir
+    if (fs.existsSync(targetCoreDir)) {
+      let backedUp = false;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          fs.renameSync(targetCoreDir, backupDir);
+          backedUp = true;
+          break;
+        } catch (e) {
+          await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
+        }
+      }
+      if (!backedUp) {
+        this.copyDirRecursive(targetCoreDir, backupDir);
+        fs.rmSync(targetCoreDir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Move new content into targetCoreDir
+    let moved = false;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        if (fs.existsSync(targetCoreDir)) {
+          fs.rmSync(targetCoreDir, { recursive: true, force: true });
+        }
+        fs.renameSync(stagingContentDir, targetCoreDir);
+        moved = true;
+        break;
+      } catch (e) {
+        await new Promise(r => setTimeout(r, 200 * (attempt + 1)));
+      }
+    }
+    if (!moved) {
+      this.copyDirRecursive(stagingContentDir, targetCoreDir);
+      fs.rmSync(stagingContentDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
    * Check for updates: checks first, and prompts user before taking action.
    */
   async checkForUpdates(options = { manual: true }) {
@@ -186,7 +231,7 @@ class UpdateManager {
   }
 
   /**
-   * Apply hot update after user confirmation.
+   * Apply hot update after user confirmation (cross-platform).
    */
   async applyUpdate(targetTag) {
     if (this.isUpdating) return;
@@ -228,40 +273,25 @@ class UpdateManager {
         throw new Error('下载的代码包完整性校验未通过（缺少核心脚本 wb_proxy.py）');
       }
 
-      console.log('[UpdateManager] Package verified. Applying atomic swap...');
+      console.log('[UpdateManager] Package verified. Applying cross-platform atomic swap...');
 
       // 1. Stop current backend process
       await this.backendManager.stop();
 
-      // 2. Backup current core
-      fs.rmSync(backupDir, { recursive: true, force: true });
-      if (fs.existsSync(coreDir)) {
-        try {
-          fs.renameSync(coreDir, backupDir);
-        } catch (e) {
-          this.copyDirRecursive(coreDir, backupDir);
-          fs.rmSync(coreDir, { recursive: true, force: true });
-        }
-      }
+      // 2. Cross-platform safe swap
+      await this.safeSwapCoreDirs(contentDir, coreDir, backupDir);
 
-      // 3. Move new core in place
-      try {
-        fs.renameSync(contentDir, coreDir);
-      } catch (e) {
-        this.copyDirRecursive(contentDir, coreDir);
-      }
-
-      // Clean staging
+      // 3. Clean staging
       fs.rmSync(stagingDir, { recursive: true, force: true });
 
-      // Save version.json
+      // 4. Save version.json
       this.setCurrentVersion({
         version: targetTag,
         updatedAt: new Date().toISOString(),
         source: this.repo
       });
 
-      // 4. Restart backend with the new code
+      // 5. Restart backend with the new code
       console.log('[UpdateManager] Restarting backend with new core...');
       await this.backendManager.start();
       await this.backendManager.waitForReady(15000);
@@ -285,6 +315,7 @@ class UpdateManager {
       const backupDir = path.join(this.backendManager.userData, 'core_backup');
       if (!fs.existsSync(path.join(coreDir, 'wb_proxy.py')) && fs.existsSync(backupDir)) {
         try {
+          fs.rmSync(coreDir, { recursive: true, force: true });
           fs.renameSync(backupDir, coreDir);
           await this.backendManager.start();
         } catch (re) {
