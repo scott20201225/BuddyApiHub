@@ -1,0 +1,108 @@
+{
+  "name": "buddy-api-hub",
+  "productName": "BuddyApiHub",
+  "version": "1.0.0",
+  "description": "BuddyApiHub - WorkBuddy to OpenAI API Gateway Desktop Client for macOS, Windows & Linux",
+  "main": "src/main/index.js",
+  "author": "ScottCheng <scottchengmingfeng@outlook.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ScottChengMingFeng/BuddyApiHub.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ScottChengMingFeng/BuddyApiHub/issues"
+  },
+  "homepage": "https://github.com/ScottChengMingFeng/BuddyApiHub#readme",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:mac": "electron-builder --mac",
+    "build:mac:arm64": "electron-builder --mac --arm64",
+    "build:mac:x64": "electron-builder --mac --x64",
+    "build:mac:universal": "electron-builder --mac --universal",
+    "build:win": "electron-builder --win",
+    "build:win:portable": "electron-builder --win portable",
+    "build:linux": "electron-builder --linux",
+    "build:linux:appimage": "electron-builder --linux AppImage",
+    "build:linux:deb": "electron-builder --linux deb",
+    "build:all": "electron-builder -mwl",
+    "sync:upstream": "node scripts/sync-upstream.js"
+  },
+  "devDependencies": {
+    "electron": "^45.3.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.scottcheng.buddyapihub",
+    "productName": "BuddyApiHub",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!accounts/*.json",
+          "!usage/*.jsonl"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "assets/icon.icns",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "dmg": {
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "BuddyApiHub"
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development"
+    }
+  }
+}
