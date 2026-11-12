@@ -27,6 +27,7 @@
     "build:linux:appimage": "electron-builder --linux AppImage",
     "build:linux:deb": "electron-builder --linux deb",
     "build:all": "electron-builder -mwl",
+    "build:assets": "node scripts/build-assets.js",
     "sync:upstream": "node scripts/sync-upstream.js"
   },
   "devDependencies": {
