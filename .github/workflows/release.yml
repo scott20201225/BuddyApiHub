@@ -143,18 +143,18 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           {
-            echo "## BuddyApiHub ${RELEASE_TAG} 全平台正式发布"
+            echo "## BuddyApiHub ${RELEASE_TAG}"
             echo
-            echo "### 📦 支持 3 大主流操作系统平台（覆盖不同芯片架构）"
+            echo "基于 Electron 的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 桌面包装外壳。"
+            echo
+            echo "### 📦 支持平台与架构"
             echo "- **macOS**: Apple Silicon (\`arm64\`) / Intel (\`x64\`)"
             echo "- **Windows**: 64 位 (\`x64\`) / ARM64 (\`arm64\`)"
-            echo "- **Linux**: x86_64 (\`x64\`) / AArch64 (\`arm64\`) (AppImage & deb)"
+            echo "- **Linux**: x86_64 (\`x64\`) / AArch64 (\`arm64\`)"
             echo
-            echo "### 🚀 核心架构与功能特性"
-            echo "- **内嵌便携独立 Python 3.11**：无需用户配置或安装 Python / Node.js，真正零依赖、零系统污染、开箱即用。"
-            echo "- **内核外壳物理级解耦**：前端桌面客户端作为宿主管理外壳，核心服务解耦运行于独立数据目录。"
-            echo "- **源头直连零感知热更新**：启动毫秒级静默比对官方最新发布内核，一键热更，无需重新打包客户端。"
-            echo "- **无痕托盘常驻**：关闭主窗口彻底隐藏 Dock/任务栏残留，支持 Retina 原生矢量深浅自适应托盘图标。"
+            echo "### 说明"
+            echo "- 内嵌便携 Python 3.11，无需配置系统环境"
+            echo "- 支持系统托盘常驻与上游内核在线更新"
             echo
             cat .github/release-notes/macos-unsigned-zh-CN.md
             echo
