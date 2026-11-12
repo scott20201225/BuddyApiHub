@@ -43,12 +43,12 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-14
+            os: macos-latest
             platform: macos
             arch: arm64
             script: build:mac:arm64
           - name: macos-x64
-            os: macos-13
+            os: macos-latest
             platform: macos
             arch: x64
             script: build:mac:x64
