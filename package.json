@@ -4,16 +4,16 @@
   "version": "1.0.0",
   "description": "BuddyApiHub - WorkBuddy to OpenAI API Gateway Desktop Client for macOS, Windows & Linux",
   "main": "src/main/index.js",
-  "author": "ScottCheng <scottchengmingfeng@outlook.com>",
+  "author": "scott20201225 <scottchengmingfeng@outlook.com>",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ScottChengMingFeng/BuddyApiHub.git"
+    "url": "https://github.com/scott20201225/BuddyApiHub.git"
   },
   "bugs": {
-    "url": "https://github.com/ScottChengMingFeng/BuddyApiHub/issues"
+    "url": "https://github.com/scott20201225/BuddyApiHub/issues"
   },
-  "homepage": "https://github.com/ScottChengMingFeng/BuddyApiHub#readme",
+  "homepage": "https://github.com/scott20201225/BuddyApiHub#readme",
   "scripts": {
     "start": "electron .",
     "build": "electron-builder",
