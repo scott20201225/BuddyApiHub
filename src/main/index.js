@@ -47,6 +47,11 @@ if (!gotTheLock) {
       // 4. Backend is ready, open main window
       windowManager.createMain();
       trayManager.updateMenu(true);
+
+      // 5. Check for core updates silently on startup (after 3.5 seconds)
+      setTimeout(() => {
+        updateManager.checkForUpdates({ manual: false });
+      }, 3500);
     } catch (err) {
       console.error('[Main] Startup failure:', err);
       dialog.showErrorBox(

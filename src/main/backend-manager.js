@@ -4,6 +4,24 @@ const path = require('path');
 const http = require('http');
 const fs = require('fs');
 
+function parseSemver(v) {
+  if (!v) return [0, 0, 0];
+  const clean = String(v).trim().replace(/^v/, '').split('-');
+  const parts = clean[0].split('.').map(n => parseInt(n, 10) || 0);
+  while (parts.length < 3) parts.push(0);
+  return parts;
+}
+
+function isNewer(v1, v2) {
+  const p1 = parseSemver(v1);
+  const p2 = parseSemver(v2);
+  for (let i = 0; i < 3; i++) {
+    if (p1[i] > p2[i]) return true;
+    if (p1[i] < p2[i]) return false;
+  }
+  return false;
+}
+
 class BackendManager {
   constructor(options = {}) {
     this.port = options.port || 8788;
@@ -45,12 +63,14 @@ class BackendManager {
       try {
         const bundledData = JSON.parse(fs.readFileSync(bundledVersionFile, 'utf8'));
         const activeData = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
-        if (bundledData.version && bundledData.version !== activeData.version) {
-          console.log(`[BackendManager] Bundled baseline (${bundledData.version}) differs from active (${activeData.version}). Resetting to bundled baseline.`);
+        // ONLY upgrade if the bundled version is strictly NEWER than active (e.g. user installed a brand new DMG release)
+        // NEVER overwrite if active is newer (e.g. active was hot-updated to a newer version)
+        if (bundledData.version && activeData.version && isNewer(bundledData.version, activeData.version)) {
+          console.log(`[BackendManager] Bundled baseline (${bundledData.version}) is newer than active (${activeData.version}). Upgrading core...`);
           shouldSeed = true;
         }
       } catch (e) {
-        shouldSeed = true;
+        // Keep current active core
       }
     }
 
