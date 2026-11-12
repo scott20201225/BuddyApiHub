@@ -179,12 +179,18 @@ class BackendManager {
       '--usage-dir', this.usageDir
     ];
 
+    const cleanEnv = {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      PYTHONNOUSERSITE: '1'
+    };
+    // Ensure total isolation from any system Python environment variables
+    delete cleanEnv.PYTHONPATH;
+    delete cleanEnv.PYTHONHOME;
+
     this.childProcess = spawn(this.pythonExecutable, args, {
       cwd: this.backendDir,
-      env: {
-        ...process.env,
-        PYTHONUNBUFFERED: '1'
-      },
+      env: cleanEnv,
       stdio: ['ignore', 'pipe', 'pipe']
     });
 
