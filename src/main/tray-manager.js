@@ -7,6 +7,7 @@ class TrayManager {
     this.port = options.port || 8788;
     this.windowManager = options.windowManager;
     this.backendManager = options.backendManager;
+    this.updateManager = options.updateManager || null;
     this.tray = null;
     this.apiUrl = `http://127.0.0.1:${this.port}/v1`;
     this.webUrl = `http://127.0.0.1:${this.port}/`;
@@ -159,6 +160,15 @@ class TrayManager {
             title: 'BuddyApiHub',
             body: '网关服务重启成功！'
           }).show();
+        }
+      },
+      {
+        label: '检查内核更新',
+        icon: this.getMenuIcon('update'),
+        click: () => {
+          if (this.updateManager) {
+            this.updateManager.checkForUpdates({ manual: true });
+          }
         }
       },
       {

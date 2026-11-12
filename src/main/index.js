@@ -2,6 +2,7 @@ const { app, dialog } = require('electron');
 const BackendManager = require('./backend-manager');
 const WindowManager = require('./window-manager');
 const TrayManager = require('./tray-manager');
+const UpdateManager = require('./update-manager');
 
 // Enforce single instance lock
 const gotTheLock = app.requestSingleInstanceLock();
@@ -12,11 +13,17 @@ if (!gotTheLock) {
   const PORT = 8788;
   const backendManager = new BackendManager({ port: PORT });
   const windowManager = new WindowManager({ port: PORT });
+  const updateManager = new UpdateManager({
+    backendManager,
+    windowManager
+  });
   const trayManager = new TrayManager({
     port: PORT,
     windowManager,
-    backendManager
+    backendManager,
+    updateManager
   });
+  updateManager.trayManager = trayManager;
 
   app.on('second-instance', () => {
     // When someone tries to run a second instance, focus our main window

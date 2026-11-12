@@ -11,24 +11,61 @@ class BackendManager {
     this.childProcess = null;
     this.isManaged = false;
 
-    // Resolve backend directory
-    if (app.isPackaged) {
-      this.backendDir = path.join(process.resourcesPath, 'backend');
-      const userData = app.getPath('userData');
-      this.accountsDir = path.join(userData, 'accounts');
-      this.usageDir = path.join(userData, 'usage');
-    } else {
-      this.backendDir = path.join(__dirname, '..', '..', 'backend');
-      this.accountsDir = path.join(this.backendDir, 'accounts');
-      this.usageDir = path.join(this.backendDir, 'usage');
-    }
+    // Resolve backend directory & user data directory
+    this.userData = app.getPath('userData');
+    this.accountsDir = path.join(this.userData, 'accounts');
+    this.usageDir = path.join(this.userData, 'usage');
+    this.activeCoreDir = path.join(this.userData, 'core');
 
+    this.bundledBackendDir = app.isPackaged
+      ? path.join(process.resourcesPath, 'backend')
+      : path.join(__dirname, '..', '..', 'backend');
+
+    // Ensure core is initialized in user-writable directory for seamless hot updates
+    this.ensureCoreInitialized();
+    this.backendDir = this.activeCoreDir;
     this.scriptPath = path.join(this.backendDir, 'wb_proxy.py');
 
     fs.mkdirSync(this.accountsDir, { recursive: true });
     fs.mkdirSync(this.usageDir, { recursive: true });
 
     this.pythonExecutable = this.detectPythonExecutable();
+  }
+
+  ensureCoreInitialized() {
+    fs.mkdirSync(this.activeCoreDir, { recursive: true });
+    const activeProxy = path.join(this.activeCoreDir, 'wb_proxy.py');
+    if (!fs.existsSync(activeProxy)) {
+      console.log(`[BackendManager] Initializing user core at: ${this.activeCoreDir}`);
+      this.copyDirSync(this.bundledBackendDir, this.activeCoreDir);
+      const versionFile = path.join(this.activeCoreDir, 'version.json');
+      if (!fs.existsSync(versionFile)) {
+        try {
+          fs.writeFileSync(versionFile, JSON.stringify({
+            version: 'v2.1.1',
+            installedAt: new Date().toISOString(),
+            source: 'bundled'
+          }, null, 2), 'utf8');
+        } catch (e) {}
+      }
+    }
+  }
+
+  copyDirSync(src, dest) {
+    fs.mkdirSync(dest, { recursive: true });
+    if (!fs.existsSync(src)) return;
+    const entries = fs.readdirSync(src, { withFileTypes: true });
+    for (const entry of entries) {
+      const s = path.join(src, entry.name);
+      const d = path.join(dest, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== '__pycache__' && entry.name !== '.git' && entry.name !== 'accounts' && entry.name !== 'usage') {
+          this.copyDirSync(s, d);
+        }
+      } else if (entry.isFile()) {
+        fs.copyFileSync(s, d);
+      }
+    }
   }
 
   detectPythonExecutable() {

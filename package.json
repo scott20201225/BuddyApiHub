@@ -31,7 +31,8 @@
     "sync:upstream": "node scripts/sync-upstream.js"
   },
   "dependencies": {
-    "@resvg/resvg-js": "^2.6.2"
+    "@resvg/resvg-js": "^2.6.2",
+    "adm-zip": "^0.6.1"
   },
   "devDependencies": {
     "electron": "^45.3.1",
