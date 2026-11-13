@@ -1,4 +1,4 @@
-const { app, Tray, Menu, clipboard, Notification, shell, nativeImage, nativeTheme } = require('electron');
+const { app, Tray, Menu, clipboard, Notification, shell, nativeImage, nativeTheme, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -201,6 +201,13 @@ class TrayManager {
           this.updateMenu(this.lastIsRunning);
         }
       },
+      {
+        label: '关于 BuddyApiHub (About)',
+        icon: this.getMenuIcon('about'),
+        click: () => {
+          this.showAboutDialog();
+        }
+      },
       { type: 'separator' },
       {
         label: '退出 BuddyApiHub',
@@ -213,6 +220,58 @@ class TrayManager {
     ]);
 
     this.tray.setContextMenu(contextMenu);
+
+    if (process.platform === 'darwin' && app.setAboutPanelOptions) {
+      app.setAboutPanelOptions({
+        applicationName: 'BuddyApiHub',
+        applicationVersion: `v${app.getVersion()}`,
+        version: `Kernel: ${kernelVer}`,
+        copyright: 'MIT License',
+        credits: '基于上游 GitHub 仓库 (Based on upstream GitHub repository):\nhttps://github.com/ardeyouxipianyi/workbuddy2api-hub\n\n每 30 分钟自动与上游官方 Release 同步打包\n(Auto-synchronized every 30 minutes via GitHub Actions)'
+      });
+    }
+  }
+
+  showAboutDialog() {
+    const appVer = app.getVersion();
+    const kernelVer = this.backendManager ? this.backendManager.getKernelVersion() : 'v2.1.3';
+    const detailText = [
+      '【关于本客户端 / About BuddyApiHub】',
+      '• 客户端定位：本软件是基于上游 GitHub 官方仓库（ardeyouxipianyi/workbuddy2api-hub）构建的跨平台桌面客户端版本。',
+      '  (This is a cross-platform desktop client based on the upstream GitHub repository: ardeyouxipianyi/workbuddy2api-hub)',
+      '',
+      `• 当前版本：客户端 v${appVer} | 内置内核 ${kernelVer}`,
+      `  (Current Versions: Client v${appVer} | Bundled Kernel ${kernelVer})`,
+      '',
+      '• 云端 30 分钟自动同步机制：',
+      '  本项目配置了 GitHub Actions 自动化流水线，每 30 分钟自动巡检上游官方仓库的最新 Release。一旦官方发布新版本，机器人将在几分钟内自动拉取最新源码、完成跨平台矩阵编译，并自动发布最新版本的安装包。',
+      '  (Automated 30-Minute Upstream Sync: A scheduled GitHub Actions workflow monitors the upstream repository every 30 minutes. Whenever a new official release is published, CI automatically synchronizes the latest code, builds all platform packages, and publishes a new release.)',
+      '',
+      '• 内核在线热更新：',
+      '  除了重新下载新版本外，客户端内置原子级热更新机制，无需重装即可在 2 秒内无缝拉取上游最新内核并原地热生效。',
+      '  (In-place Hot Updates: Users can also seamlessly hot-update the kernel in 2 seconds via the tray menu without reinstalling.)',
+      '',
+      '• 开源协议 (License)：MIT License',
+      '• 上游 GitHub 仓库：https://github.com/ardeyouxipianyi/workbuddy2api-hub',
+      '• 客户端 GitHub 仓库：https://github.com/scott20201225/BuddyApiHub'
+    ].join('\n');
+
+    dialog.showMessageBox({
+      type: 'info',
+      title: '关于 BuddyApiHub / About BuddyApiHub',
+      message: `BuddyApiHub v${appVer} (内核 ${kernelVer})`,
+      detail: detailText,
+      buttons: ['确定 (OK)', '访问上游仓库 (Upstream)', '访问客户端仓库 (Client Repo)'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true
+    }).then(({ response }) => {
+      if (response === 1) {
+        shell.openExternal('https://github.com/ardeyouxipianyi/workbuddy2api-hub');
+      } else if (response === 2) {
+        shell.openExternal('https://github.com/scott20201225/BuddyApiHub');
+      }
+    });
   }
 }
 

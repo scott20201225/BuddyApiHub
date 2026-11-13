@@ -25,7 +25,7 @@ if (fs.existsSync(traySvg)) {
 }
 
 // 2. Verify Menu SVGs
-const menuIcons = ['dashboard', 'copy', 'browser', 'folder', 'restart', 'update', 'quit', 'checkbox-checked', 'checkbox-unchecked'];
+const menuIcons = ['dashboard', 'copy', 'browser', 'folder', 'restart', 'update', 'quit', 'checkbox-checked', 'checkbox-unchecked', 'about'];
 for (const name of menuIcons) {
   const p = path.join(menuDir, `${name}.svg`);
   if (fs.existsSync(p)) {

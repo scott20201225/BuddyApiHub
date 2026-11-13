@@ -1,7 +1,7 @@
 # BuddyApiHub 🚀
 
 > **WorkBuddy to OpenAI API Gateway Desktop Client for macOS, Windows & Linux**  
-> 一键跨平台桌面客户端：免去繁琐的手动命令与 Docker 部署，开箱即用，托盘常驻，为所有 AI 客户端提供即开即用的标准 OpenAI 格式接口。
+> 基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的一键跨平台原生桌面客户端：免去手动终端命令与 Docker 部署，开箱即用，托盘常驻，为所有 AI 客户端提供即开即用的标准 OpenAI 格式接口。
 
 <p align="center">
   <img src="assets/icon.png" width="128" height="128" alt="BuddyApiHub Logo">
@@ -10,6 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-45.x-47848F?style=flat-square" alt="Electron">
+  <img src="https://img.shields.io/badge/Upstream%20Sync-Every%2030%20Mins-brightgreen?style=flat-square" alt="Upstream Sync">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
 </p>
@@ -18,42 +19,42 @@
 
 ## 🌟 为什么做 BuddyApiHub？
 
-原本的 `workbuddy2api-hub` 是一款极其优秀的网关核心，但日常使用时：
+原本的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 是一款极其优秀的网关核心，但日常使用时：
 - 每次都要打开终端手动运行 `.bat` 或 `.sh` 脚本；
 - 终端黑窗口不能关闭，一关代理服务就中断；
 - 每次都要手动打开浏览器输入 `http://127.0.0.1:8788/`；
-- **官方一旦更新了模型映射或修复了限流 Bug，普通用户不会用 Git 或命令行，必须等待客户端作者重新打包发布新版本，苦不堪言**。
+- **官方一旦更新了模型映射或修复了限流 Bug，普通用户不会用 Git 或命令行，必须苦等客户端作者重新打包发布新版本**。
 
 **BuddyApiHub 将核心网关封装为完整的跨平台原生应用，并彻底攻克了上述痛点**：
 
-1. **双击即启**：像使用微信、网易云一样双击图标即启动，自动在后台拉起 Python 网关引擎；
+1. **双击即启**：像使用普通桌面软件一样双击图标即启动，内嵌独立便携 Python 3.11 环境，无需预装任何运行库；
 2. **托盘常驻 & 无痕后台**：关闭窗口时自动最小化到系统托盘，**macOS Dock 栏与 Windows 任务栏彻底隐藏无残留**，安安静静在系统状态栏常驻；
-3. **🚀 零摩擦“内核热更新”（核心特性）**：客户端直接直连官方源头仓库 `ardeyouxipianyi/workbuddy2api-hub`。官方更新新模型或修复 Bug 时，**客户端开机自动检查或托盘一键热更新，2 秒内自动拉取官方源码原地热更，彻底免去等待客户端作者打包、免去重新下载 DMG/EXE 的困扰！**
-4. **跨平台全覆盖**：完美支持 **macOS（Intel + Apple Silicon）**、**Windows（安装版 + 绿色便携版）**、**Linux（AppImage + deb）**。
+3. **🤖 每 30 分钟自动化全平台同步发布**：配置了 GitHub Actions 自动化流水线，**每 30 分钟自动巡检上游官方 Release**，一旦官方发布新版本，云端全自动拉取最新源码并完成全平台 6 大架构的自动构建与自动发布；
+4. **🚀 零摩擦“内核原地热更新”（双重保障）**：已安装的客户端开机自动检查或托盘一键热更新，2 秒内自动拉取官方源码原地热更，免去重新下载 DMG/EXE 的繁琐；
+5. **跨平台全覆盖**：完美支持 **macOS（Intel + Apple Silicon）**、**Windows（x64 + ARM64）**、**Linux（x64 + ARM64）**。
 
 ---
 
-## 🔄 核心热更新原理与跨平台流程
+## ⏱️ 每 30 分钟官方 Release 自动化同步机制 (30-Minute Upstream Auto-Sync)
 
-为了解决开源二次封装客户端“上游更新慢半拍”的通病，BuddyApiHub 在架构上实现了 **“桌面外壳与内核 100% 物理隔离”**：
+为了彻底解决二次封装开源项目“上游更新慢半拍”的痛点，BuddyApiHub 在 GitHub CI/CD 上部署了无人值守的自动化巡检系统：
 
 ```mermaid
 flowchart TD
-    A["桌面应用启动 (自动巡检) / 托盘菜单「检查内核更新」"] --> B["后台静默比对官方 GitHub 最新 Release Tag"]
-    B -->|已是最新| C["完全静默 (手动点击时提示：已是最新版本)"]
-    B -->|发现官方新版如 v2.1.2| D["弹出原生确认弹窗：发现官方内核新版本"]
-    D -->|点击稍后提醒| E["保持当前稳定版本运行，绝不强制打扰"]
-    D -->|用户点击「立即热更新」| F["下载官方完整 Release 代码包 (仅 ~2MB)"]
-    F --> G["解压至临时暂存区，严格校验 wb_proxy.py 完整性"]
-    G --> H["跨平台原子级替换至用户数据目录 core/"]
-    H --> I["毫秒级优雅重启 Python 网关子进程"]
-    I --> J["系统弹出成功通知：🎉 内核已成功热升级至最新版！"]
+    A["⏰ GitHub 定时器 (每 30 分钟自动运行)"] --> B["🔍 探知官方最新 Release (ardeyouxipianyi/workbuddy2api-hub)"]
+    B --> C{"是否检测到官方发布新版本？"}
+    C -- "否 (无新版)" --> D["5 秒内静默退出，零资源浪费"]
+    C -- "是 (如检测到 v2.1.3)" --> E["自动拉取官方最新发布源码并同步到工程"]
+    E --> F["自动同步内核版本号并递增客户端补丁版本"]
+    F --> G["自动向仓库提交代码并打上对应 Git Tag"]
+    G --> H["🚀 触发 6 大架构虚拟机并发构建各平台安装包"]
+    H --> I["📦 自动生成 SHA256SUMS.txt 并发布到 GitHub Releases"]
 ```
 
-### 跨平台热更新处理机制（macOS / Windows / Linux）：
-- **macOS**：运行内核放在用户目录 `~/Library/Application Support/BuddyApiHub/core/`，彻底避开 `/Applications/` 目录的只读权限限制与签名破坏风险。
-- **Windows**：Windows 系统对正在运行的 Python 进程文件有严格的文件锁定（`EBUSY` / `EPERM`）。客户端通过 `taskkill` 杀掉旧子进程后，内置了**多重退避文件重命名与重试保护**（`safeSwapCoreDirs`），确保在释放句柄后瞬间完成原子替换，失败自动回滚备份。
-- **Linux**：适配 `~/.config/BuddyApiHub/core/`，天然兼容 AppImage 与 deb 运行沙箱，无需 root 提权。
+* **高频巡检**：每 30 分钟自动检测一次，保障发布页面的安装包始终紧跟官方源头；
+* **双重更新保障**：
+  * **全新下载用户**：在 GitHub Releases 永远能下载到内置官方最新内核的完整安装包；
+  * **已安装在用用户**：可通过客户端托盘菜单点击「检查内核更新」，2 秒秒级原地拉取热更新，无需重新安装。
 
 ---
 
@@ -67,7 +68,7 @@ flowchart TD
 | **Windows** | **ARM64 (`arm64`)** | `BuddyApiHub-*-win-arm64-setup.exe` / `.zip` | 高通骁龙等 Windows on ARM 设备 |
 | **macOS** | **Apple Silicon (`arm64`)** | `BuddyApiHub-*-mac-arm64.dmg` / `.zip` | M1 / M2 / M3 / M4 芯片 Mac |
 | **macOS** | **Intel (`x64`)** | `BuddyApiHub-*-mac-x64.dmg` / `.zip` | Intel 处理器 Mac |
-| **Linux** | **x86_64 (`x64`)** | `BuddyApiHub-*-linux-x64.AppImage` / `.deb` | 主流 x64 Linux 发行版（Ubuntu/Debian等） |
+| **Linux** | **x86_64 (`x64`)** | `BuddyApiHub-*-linux-x86_64.AppImage` / `.deb` | 主流 x64 Linux 发行版（Ubuntu/Debian等） |
 | **Linux** | **AArch64 (`arm64`)** | `BuddyApiHub-*-linux-arm64.AppImage` / `.tar.gz` | 树莓派、ARM 架构 Linux 设备 |
 
 ### 🍎 macOS 安装与“软件已损坏”解决说明
@@ -85,6 +86,22 @@ flowchart TD
 4. 重新点击启动 `/Applications/BuddyApiHub.app` 即可正常使用！
 
 > 💡 **提示**：若未将软件拖入系统的 `应用程序`（Applications）文件夹，在终端中输入 `sudo xattr -r -d com.apple.quarantine `（注意最后保留一个空格），然后直接将 `BuddyApiHub.app` 图标拖拽进终端窗口后回车即可。
+
+---
+
+## ℹ️ 关于本客户端 (About BuddyApiHub)
+
+### 中文说明 (Chinese)
+* **定位与归属**：本软件是基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的跨平台原生桌面客户端版本。
+* **自动化跟进机制**：本项目配置了 GitHub Actions 自动化巡检定时任务，**每 30 分钟自动与上游官方仓库比对同步**。一旦官方发布新 Release，机器人将在几分钟内自动拉取官方最新发布代码，完成全平台（macOS / Windows / Linux 各架构）自动化构建并发布最新客户端安装包。
+* **双重更新架构**：不仅支持通过 GitHub 下载最新 Release 安装包，在桌面客户端托盘菜单中还内置了原子级热更新机制，无需重装即可 2 秒原地拉取官方最新内核热生效。
+* **致谢**：衷心感谢官方上游项目 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 作者及社区的卓越贡献！
+
+### English Description
+* **Project Nature**: BuddyApiHub is a cross-platform native desktop client built on top of the upstream official GitHub repository: [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub).
+* **30-Minute Upstream Auto-Sync**: This repository runs a dedicated GitHub Actions workflow that **automatically monitors the upstream official repository every 30 minutes**. Whenever upstream publishes a new Release, the CI bot automatically pulls the latest source code, updates versions, and builds & publishes new installers for all 6 target architectures across macOS, Windows, and Linux.
+* **Dual-Track Updates**: Besides downloading fresh installers from GitHub Releases, the desktop client features an in-place atomic hot-updater. Users can update the Python gateway core in 2 seconds directly from the system tray menu without reinstalling.
+* **Acknowledgments**: Special thanks to the author and contributors of [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) for their outstanding work.
 
 ---
 
@@ -117,4 +134,4 @@ npm start
 ## 📄 开源许可证
 
 本项目基于 [MIT 许可证](LICENSE) 开源。  
-底层网关协议来自 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub)。
+上游核心网关项目归属：[ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub)。
