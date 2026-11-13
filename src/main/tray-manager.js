@@ -96,7 +96,7 @@ class TrayManager {
   setup() {
     const trayImage = this.getTrayIcon();
     this.tray = new Tray(trayImage);
-    this.tray.setToolTip('BuddyApiHub - WorkBuddy API Gateway');
+    this.tray.setToolTip('BuddyApiHub - WorkBuddy Multi-Protocol AI Gateway');
 
     this.updateMenu(true);
 
@@ -144,7 +144,7 @@ class TrayManager {
           clipboard.writeText(this.apiUrl);
           new Notification({
             title: 'BuddyApiHub',
-            body: `已复制 API 接口地址: ${this.apiUrl}`
+            body: `已复制 API 接口地址: ${this.apiUrl}\n(支持 OpenAI / Responses / Claude Messages 等多协议)`
           }).show();
         }
       },
@@ -237,8 +237,9 @@ class TrayManager {
     const kernelVer = this.backendManager ? this.backendManager.getKernelVersion() : 'v2.1.3';
     const detailText = [
       '【关于本客户端 / About BuddyApiHub】',
-      '• 客户端定位：本软件是基于上游 GitHub 官方仓库（ardeyouxipianyi/workbuddy2api-hub）构建的跨平台桌面客户端版本。',
-      '  (This is a cross-platform desktop client based on the upstream GitHub repository: ardeyouxipianyi/workbuddy2api-hub)',
+      '• 客户端定位：本软件是基于上游 GitHub 官方仓库（ardeyouxipianyi/workbuddy2api-hub）构建的跨平台多协议大模型网关客户端。',
+      '  不仅支持标准 OpenAI Chat Completions 协议，还全面支持 OpenAI Responses（Codex CLI）、Anthropic Claude Messages（Claude Code）以及多模态图像/视频生成等多种主流 API 协议格式。',
+      '  (This is a multi-protocol AI gateway desktop client based on upstream GitHub repo: ardeyouxipianyi/workbuddy2api-hub. It supports OpenAI Chat Completions, OpenAI Responses for Codex CLI, Anthropic Claude Messages for Claude Code, and Image/Video Generation APIs.)',
       '',
       `• 当前版本：客户端 v${appVer} | 内置内核 ${kernelVer}`,
       `  (Current Versions: Client v${appVer} | Bundled Kernel ${kernelVer})`,

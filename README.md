@@ -1,7 +1,7 @@
 # BuddyApiHub 🚀
 
-> **WorkBuddy to OpenAI API Gateway Desktop Client for macOS, Windows & Linux**  
-> 基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的一键跨平台原生桌面客户端：免去手动终端命令与 Docker 部署，开箱即用，托盘常驻，为所有 AI 客户端提供即开即用的标准 OpenAI 格式接口。
+> **WorkBuddy & CodeArts Multi-Protocol AI Gateway Desktop Client (macOS, Windows & Linux)**  
+> 基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的原生多协议跨平台桌面客户端：免去手动终端命令与 Docker 部署，开箱即用，托盘常驻，为所有 AI 客户端提供即开即用的标准多协议接口（兼容 OpenAI Chat Completions、OpenAI Responses、Anthropic Claude Messages 及图像/视频多模态接口）。
 
 <p align="center">
   <img src="assets/icon.png" width="128" height="128" alt="BuddyApiHub Logo">
@@ -10,8 +10,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Electron-45.x-47848F?style=flat-square" alt="Electron">
+  <img src="https://img.shields.io/badge/Protocols-OpenAI%20%7C%20Claude%20%7C%20Responses%20%7C%20Media-orange?style=flat-square" alt="Protocols">
   <img src="https://img.shields.io/badge/Upstream%20Sync-Every%2030%20Mins-brightgreen?style=flat-square" alt="Upstream Sync">
-  <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/License-MIT-green.svg?style=flat-square" alt="License">
 </p>
 
@@ -19,7 +19,7 @@
 
 ## 🌟 为什么做 BuddyApiHub？
 
-原本的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 是一款极其优秀的网关核心，但日常使用时：
+原本的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 是一款极其优秀的网关核心，不仅能将 WorkBuddy（国际版/国内版）与 CodeArts 转化为多种标准接口，但在日常使用时：
 - 每次都要打开终端手动运行 `.bat` 或 `.sh` 脚本；
 - 终端黑窗口不能关闭，一关代理服务就中断；
 - 每次都要手动打开浏览器输入 `http://127.0.0.1:8788/`；
@@ -29,9 +29,14 @@
 
 1. **双击即启**：像使用普通桌面软件一样双击图标即启动，内嵌独立便携 Python 3.11 环境，无需预装任何运行库；
 2. **托盘常驻 & 无痕后台**：关闭窗口时自动最小化到系统托盘，**macOS Dock 栏与 Windows 任务栏彻底隐藏无残留**，安安静静在系统状态栏常驻；
-3. **🤖 每 30 分钟自动化全平台同步发布**：配置了 GitHub Actions 自动化流水线，**每 30 分钟自动巡检上游官方 Release**，一旦官方发布新版本，云端全自动拉取最新源码并完成全平台 6 大架构的自动构建与自动发布；
-4. **🚀 零摩擦“内核原地热更新”（双重保障）**：已安装的客户端开机自动检查或托盘一键热更新，2 秒内自动拉取官方源码原地热更，免去重新下载 DMG/EXE 的繁琐；
-5. **跨平台全覆盖**：完美支持 **macOS（Intel + Apple Silicon）**、**Windows（x64 + ARM64）**、**Linux（x64 + ARM64）**。
+3. **🌐 全面支持多种大模型协议（不仅是单一 OpenAI 格式）**：
+   - **OpenAI Chat Completions 协议**（`/v1/chat/completions`）：完美兼容 NextChat、Cherry Studio、Chatbox、LobeChat、Cursor 等各类工具；
+   - **OpenAI Responses API 协议**（`/v1/responses`）：原生适配 OpenAI Codex CLI 命令行工具；
+   - **Anthropic Claude Messages 协议**（`/v1/messages`）：支持 Claude Code 命令行编程工具原生调用；
+   - **多模态图像与视频生成接口**（`/v1/images/generations`、`/v1/videos`）：支持图像生成、编辑与视频任务生成；
+4. **🤖 每 30 分钟自动化全平台同步发布**：配置了 GitHub Actions 自动化流水线，**每 30 分钟自动巡检上游官方 Release**，一旦官方发布新版本，云端全自动拉取最新源码并完成全平台 6 大架构的自动构建与自动发布；
+5. **🚀 零摩擦“内核原地热更新”（双重保障）**：已安装的客户端开机自动检查或托盘一键热更新，2 秒内自动拉取官方源码原地热更，免去重新下载 DMG/EXE 的繁琐；
+6. **跨平台全覆盖**：完美支持 **macOS（Intel + Apple Silicon）**、**Windows（x64 + ARM64）**、**Linux（x64 + ARM64）**。
 
 ---
 
@@ -92,13 +97,15 @@ flowchart TD
 ## ℹ️ 关于本客户端 (About BuddyApiHub)
 
 ### 中文说明 (Chinese)
-* **定位与归属**：本软件是基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的跨平台原生桌面客户端版本。
+* **定位与归属**：本软件是基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的跨平台多协议大模型网关原生桌面客户端。
+* **多协议接口支持**：不仅支持标准 OpenAI Chat Completions 协议，还全面支持 OpenAI Responses（Codex CLI）、Anthropic Claude Messages（Claude Code）以及多模态图像/视频生成等多种主流 API 协议格式。
 * **自动化跟进机制**：本项目配置了 GitHub Actions 自动化巡检定时任务，**每 30 分钟自动与上游官方仓库比对同步**。一旦官方发布新 Release，机器人将在几分钟内自动拉取官方最新发布代码，完成全平台（macOS / Windows / Linux 各架构）自动化构建并发布最新客户端安装包。
 * **双重更新架构**：不仅支持通过 GitHub 下载最新 Release 安装包，在桌面客户端托盘菜单中还内置了原子级热更新机制，无需重装即可 2 秒原地拉取官方最新内核热生效。
 * **致谢**：衷心感谢官方上游项目 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 作者及社区的卓越贡献！
 
 ### English Description
-* **Project Nature**: BuddyApiHub is a cross-platform native desktop client built on top of the upstream official GitHub repository: [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub).
+* **Project Nature**: BuddyApiHub is a cross-platform multi-protocol AI gateway desktop client built on top of the upstream official GitHub repository: [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub).
+* **Multi-Protocol API Support**: Converts WorkBuddy & CodeArts into multiple standard AI protocols—not just OpenAI Chat Completions, but also OpenAI Responses (for Codex CLI), Anthropic Claude Messages (for Claude Code), and Multimodal Image/Video Generation APIs.
 * **30-Minute Upstream Auto-Sync**: This repository runs a dedicated GitHub Actions workflow that **automatically monitors the upstream official repository every 30 minutes**. Whenever upstream publishes a new Release, the CI bot automatically pulls the latest source code, updates versions, and builds & publishes new installers for all 6 target architectures across macOS, Windows, and Linux.
 * **Dual-Track Updates**: Besides downloading fresh installers from GitHub Releases, the desktop client features an in-place atomic hot-updater. Users can update the Python gateway core in 2 seconds directly from the system tray menu without reinstalling.
 * **Acknowledgments**: Special thanks to the author and contributors of [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) for their outstanding work.
