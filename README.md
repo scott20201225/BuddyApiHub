@@ -1,6 +1,6 @@
 # BuddyApiHub 🚀
 
-> **WorkBuddy & CodeArts Multi-Protocol AI Gateway Desktop Client (macOS, Windows & Linux)**  
+> **WorkBuddy Multi-Protocol AI Gateway Desktop Client (macOS, Windows & Linux)**  
 > 基于上游 GitHub 官方仓库 [ardeyouxipianyi/workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 构建的原生多协议跨平台桌面客户端：免去手动终端命令与 Docker 部署，开箱即用，托盘常驻，为所有 AI 客户端提供即开即用的标准多协议接口（兼容 OpenAI Chat Completions、OpenAI Responses、Anthropic Claude Messages 及图像/视频多模态接口）。
 
 <p align="center">
