@@ -52,6 +52,8 @@ class WindowManager {
       icon: this.iconPath,
       backgroundColor: '#0b1120',
       show: false,
+      fullscreenable: false, // Prevents creating a separate native macOS Space on maximize; turns the green button into Zoom (+)
+      maximizable: true,
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
@@ -73,18 +75,14 @@ class WindowManager {
       if (this.splashWindow && !this.splashWindow.isDestroyed()) {
         this.splashWindow.close();
       }
-      this.mainWindow.show();
-      this.mainWindow.focus();
+      this.show();
     });
 
-    // Close button hides window to system tray and hides Dock / taskbar icon
+    // Close button hides window to system tray and hides Dock / taskbar icon safely
     this.mainWindow.on('close', (event) => {
       if (!this.isQuitting) {
         event.preventDefault();
-        this.mainWindow.hide();
-        if (process.platform === 'darwin' && app.dock) {
-          app.dock.hide();
-        }
+        this.hide();
       }
     });
 
@@ -105,19 +103,57 @@ class WindowManager {
     });
   }
 
-  show() {
-    if (this.mainWindow) {
-      if (process.platform === 'darwin' && app.dock) {
-        app.dock.show();
+  async show() {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+      this.createMain();
+      return;
+    }
+
+    if (process.platform === 'darwin' && app.dock) {
+      try {
+        await app.dock.show();
+      } catch (e) {
+        // ignore
       }
-      if (this.mainWindow.isMinimized()) this.mainWindow.restore();
+    }
+
+    if (this.mainWindow.isFullScreen()) {
+      this.mainWindow.setFullScreen(false);
+    }
+
+    if (this.mainWindow.isMinimized()) {
+      this.mainWindow.restore();
+    }
+
+    if (process.platform === 'darwin') {
+      // Pull window to current active desktop space and bring to front
+      this.mainWindow.setVisibleOnAllWorkspaces(true);
+      this.mainWindow.show();
+      this.mainWindow.focus();
+      this.mainWindow.setVisibleOnAllWorkspaces(false);
+      if (app.focus) {
+        app.focus({ steal: true });
+      }
+    } else {
       this.mainWindow.show();
       this.mainWindow.focus();
     }
   }
 
   hide() {
-    if (this.mainWindow) {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+
+    if (this.mainWindow.isFullScreen()) {
+      this.mainWindow.once('leave-full-screen', () => {
+        if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+          this.mainWindow.hide();
+          if (process.platform === 'darwin' && app.dock) {
+            app.dock.hide();
+          }
+        }
+      });
+      this.mainWindow.setFullScreen(false);
+    } else {
       this.mainWindow.hide();
       if (process.platform === 'darwin' && app.dock) {
         app.dock.hide();
@@ -126,8 +162,8 @@ class WindowManager {
   }
 
   toggle() {
-    if (!this.mainWindow) {
-      this.createMain();
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+      this.show();
       return;
     }
     if (this.mainWindow.isVisible()) {
