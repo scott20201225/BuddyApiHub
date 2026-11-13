@@ -227,7 +227,7 @@ class TrayManager {
         applicationVersion: `v${app.getVersion()}`,
         version: `Kernel: ${kernelVer}`,
         copyright: 'MIT License',
-        credits: '基于上游 GitHub 仓库 (Based on upstream GitHub repository):\nhttps://github.com/ardeyouxipianyi/workbuddy2api-hub\n\n每 30 分钟自动与上游官方 Release 同步打包\n(Auto-synchronized every 30 minutes via GitHub Actions)'
+        credits: '基于上游 GitHub 仓库 (Based on upstream GitHub repository):\nhttps://github.com/ardeyouxipianyi/workbuddy2api-hub\n\n每 30 分钟自动与上游官方 Release 同步打包\n(Auto-synchronized every 30 minutes via GitHub Actions)\n\n免责声明 (Disclaimer):\n本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。'
       });
     }
   }
@@ -251,6 +251,10 @@ class TrayManager {
       '• 内核在线热更新：',
       '  除了重新下载新版本外，客户端内置原子级热更新机制，无需重装即可在 2 秒内无缝拉取上游最新内核并原地热生效。',
       '  (In-place Hot Updates: Users can also seamlessly hot-update the kernel in 2 seconds via the tray menu without reinstalling.)',
+      '',
+      '• ⚠️ 免责声明 (Disclaimer)：',
+      '  本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。',
+      '  (This project is intended solely for protocol study and personal development/testing, without any commercial service or availability warranty. Any account risk control, restriction, or ban resulting from using unofficial clients is entirely the user\'s responsibility. Please prioritize using official clients.)',
       '',
       '• 开源协议 (License)：MIT License',
       '• 上游 GitHub 仓库：https://github.com/ardeyouxipianyi/workbuddy2api-hub',

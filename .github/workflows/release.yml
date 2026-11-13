@@ -189,6 +189,10 @@ jobs:
             echo "- 内嵌独立便携 Python 3.11 环境，开箱即用"
             echo "- 系统托盘图标自适应深色/浅色主题"
             echo
+            echo "### ⚠️ 免责声明 (Disclaimer)"
+            echo "本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。"
+            echo "*(This project is intended solely for protocol study and personal development/testing, without any commercial service or availability warranty. Any account risk control, restriction, or ban resulting from using unofficial clients is entirely the user's responsibility. Please prioritize using official clients.)*"
+            echo
             cat .github/release-notes/macos-unsigned-zh-CN.md
             echo
             echo "## 校验下载文件 (Verifying downloads)"

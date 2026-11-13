@@ -17,6 +17,12 @@
 
 ---
 
+> ### ⚠️ 免责声明 (Disclaimer)
+> 本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。  
+> *(This project is intended solely for protocol study and personal development/testing, without any commercial service or availability warranty. Any account risk control, restriction, or ban resulting from using unofficial clients is entirely the user's responsibility. Please prioritize using official clients.)*
+
+---
+
 ## 🌟 为什么做 BuddyApiHub？
 
 原本的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 是一款极其优秀的网关核心，不仅能将 WorkBuddy（国际版/国内版）与 CodeArts 转化为多种标准接口，但在日常使用时：
@@ -101,6 +107,7 @@ flowchart TD
 * **多协议接口支持**：不仅支持标准 OpenAI Chat Completions 协议，还全面支持 OpenAI Responses（Codex CLI）、Anthropic Claude Messages（Claude Code）以及多模态图像/视频生成等多种主流 API 协议格式。
 * **自动化跟进机制**：本项目配置了 GitHub Actions 自动化巡检定时任务，**每 30 分钟自动与上游官方仓库比对同步**。一旦官方发布新 Release，机器人将在几分钟内自动拉取官方最新发布代码，完成全平台（macOS / Windows / Linux 各架构）自动化构建并发布最新客户端安装包。
 * **双重更新架构**：不仅支持通过 GitHub 下载最新 Release 安装包，在桌面客户端托盘菜单中还内置了原子级热更新机制，无需重装即可 2 秒原地拉取官方最新内核热生效。
+* **免责声明**：本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。
 * **致谢**：衷心感谢官方上游项目 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 作者及社区的卓越贡献！
 
 ### English Description
@@ -108,6 +115,7 @@ flowchart TD
 * **Multi-Protocol API Support**: Converts WorkBuddy & CodeArts into multiple standard AI protocols—not just OpenAI Chat Completions, but also OpenAI Responses (for Codex CLI), Anthropic Claude Messages (for Claude Code), and Multimodal Image/Video Generation APIs.
 * **30-Minute Upstream Auto-Sync**: This repository runs a dedicated GitHub Actions workflow that **automatically monitors the upstream official repository every 30 minutes**. Whenever upstream publishes a new Release, the CI bot automatically pulls the latest source code, updates versions, and builds & publishes new installers for all 6 target architectures across macOS, Windows, and Linux.
 * **Dual-Track Updates**: Besides downloading fresh installers from GitHub Releases, the desktop client features an in-place atomic hot-updater. Users can update the Python gateway core in 2 seconds directly from the system tray menu without reinstalling.
+* **Disclaimer**: This project is intended solely for protocol study and personal development/testing, without any commercial service or availability warranty. Any account risk control, restriction, or ban resulting from using unofficial clients is entirely the user's responsibility. Please prioritize using official clients.
 * **Acknowledgments**: Special thanks to the author and contributors of [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) for their outstanding work.
 
 ---
