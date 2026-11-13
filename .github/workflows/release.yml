@@ -107,6 +107,21 @@ jobs:
       - name: Install NPM Dependencies
         run: npm ci || npm install
 
+      - name: Sync package.json version with release tag
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const cleanVer = (process.env.RELEASE_TAG || '').replace(/^v/, '');
+            if (cleanVer) {
+              pkg.version = cleanVer;
+              fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+              console.log('package.json version dynamically synchronized to: ' + cleanVer);
+            }
+          "
+
       - name: Build target
         run: npm run ${{ matrix.script }}
 
