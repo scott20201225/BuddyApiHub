@@ -3,7 +3,7 @@ name: Auto Sync Upstream Release
 on:
   schedule:
     # Run every 30 minutes
-    - cron: '*/30 * * * *'
+    - cron: '5,35 * * * *'
   workflow_dispatch:
 
 permissions:
