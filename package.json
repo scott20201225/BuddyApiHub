@@ -1,7 +1,7 @@
 {
   "name": "buddy-api-hub",
   "productName": "BuddyApiHub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "BuddyApiHub - WorkBuddy to OpenAI API Gateway Desktop Client for macOS, Windows & Linux",
   "main": "src/main/index.js",
   "author": "scott20201225 <scottchengmingfeng@outlook.com>",
@@ -69,6 +69,7 @@
       }
     ],
     "mac": {
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
       "category": "public.app-category.developer-tools",
       "icon": "assets/icon.icns",
       "target": [
@@ -79,6 +80,7 @@
       "gatekeeperAssess": false
     },
     "dmg": {
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
       "contents": [
         {
           "x": 130,
@@ -93,13 +95,15 @@
       ]
     },
     "win": {
+      "artifactName": "${productName}-${version}-win-${arch}.${ext}",
       "icon": "assets/icon.ico",
       "target": [
         "nsis",
-        "portable"
+        "zip"
       ]
     },
     "nsis": {
+      "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
@@ -107,7 +111,11 @@
       "createStartMenuShortcut": true,
       "shortcutName": "BuddyApiHub"
     },
+    "portable": {
+      "artifactName": "${productName}-${version}-win-${arch}-portable.${ext}"
+    },
     "linux": {
+      "artifactName": "${productName}-${version}-linux-${arch}.${ext}",
       "icon": "assets/icon.png",
       "target": [
         "AppImage",
