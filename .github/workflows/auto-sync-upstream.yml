@@ -10,6 +10,10 @@ permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: auto-sync-upstream
+  cancel-in-progress: false
+
 jobs:
   check-and-sync:
     name: Check & Sync Upstream Release
@@ -59,23 +63,20 @@ jobs:
           clean_ver=$(echo "${new_tag}" | sed 's/^v//')
           echo "Next BuddyApiHub tag: ${new_tag} (clean: ${clean_ver})"
 
-          # 3. Synchronize package.json version
-          node -e "
-            const fs = require('fs');
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            pkg.version = '${clean_ver}';
-            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-            console.log('Updated package.json to ${clean_ver}');
-          "
+          # 3. Synchronize package.json and package-lock.json version
+          npm version "${clean_ver}" --no-git-tag-version --allow-same-version
+          echo "Updated package.json and lockfile to ${clean_ver}"
 
           # 4. Configure git committer identity
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # 5. Commit and push to main
+          # 5. Commit and push to main (if changes exist)
           git add -A
-          git commit -m "chore(upstream): auto-sync upstream kernel ${UPSTREAM_TAG} and bump to ${new_tag}"
-          git push origin main
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(upstream): auto-sync upstream kernel ${UPSTREAM_TAG} and bump to ${new_tag}"
+            git push origin main
+          fi
 
           # 6. Create and push tag
           git tag -a "${new_tag}" -m "Release ${new_tag} (Official upstream kernel ${UPSTREAM_TAG})"
