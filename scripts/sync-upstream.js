@@ -131,6 +131,27 @@ async function main() {
     process.exit(1);
   }
 
+  // Support lightweight check mode for auto-sync cron workflows
+  if (process.argv.includes('--check-only')) {
+    const versionFile = path.join(targetBackendDir, 'version.json');
+    let currentVersion = null;
+    if (fs.existsSync(versionFile)) {
+      try {
+        currentVersion = JSON.parse(fs.readFileSync(versionFile, 'utf8')).version;
+      } catch (e) {}
+    }
+    const hasUpdate = (currentVersion !== latestTag);
+    console.log(`[Sync] Integrated kernel: ${currentVersion || 'none'}`);
+    console.log(`[Sync] Official upstream:  ${latestTag}`);
+    console.log(`[Sync] Has new release:   ${hasUpdate}`);
+    if (process.env.GITHUB_OUTPUT) {
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_update=${hasUpdate}\n`);
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, `latest_tag=${latestTag}\n`);
+      fs.appendFileSync(process.env.GITHUB_OUTPUT, `current_version=${currentVersion || ''}\n`);
+    }
+    return;
+  }
+
   // 1. Fetch release files into cache directory
   fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
   let fetchSuccess = false;

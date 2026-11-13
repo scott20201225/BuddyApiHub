@@ -1,0 +1,87 @@
+name: Auto Sync Upstream Release
+
+on:
+  schedule:
+    # Run every 30 minutes
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  check-and-sync:
+    name: Check & Sync Upstream Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Check for upstream release update
+        id: check
+        run: node scripts/sync-upstream.js --check-only
+
+      - name: Sync upstream and trigger release
+        if: steps.check.outputs.has_update == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.latest_tag }}
+        run: |
+          echo "=========================================================="
+          echo "🎉 New official upstream release detected: ${UPSTREAM_TAG}"
+          echo "=========================================================="
+
+          # 1. Install dependencies and pull upstream code
+          npm ci || npm install
+          node scripts/sync-upstream.js
+
+          # 2. Determine next BuddyApiHub semver release tag
+          latest_git_tag=$(git tag -l "v*" | sort -V | tail -n 1)
+          if [ -z "$latest_git_tag" ]; then
+            latest_git_tag="v1.0.2"
+          fi
+          echo "Latest existing git tag: ${latest_git_tag}"
+
+          new_tag=$(node -e "
+            const cur = '${latest_git_tag}'.replace(/^v/, '').split('.').map(Number);
+            cur[2] = (cur[2] || 0) + 1;
+            console.log('v' + cur.join('.'));
+          ")
+          clean_ver=$(echo "${new_tag}" | sed 's/^v//')
+          echo "Next BuddyApiHub tag: ${new_tag} (clean: ${clean_ver})"
+
+          # 3. Synchronize package.json version
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.version = '${clean_ver}';
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+            console.log('Updated package.json to ${clean_ver}');
+          "
+
+          # 4. Configure git committer identity
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # 5. Commit and push to main
+          git add -A
+          git commit -m "chore(upstream): auto-sync upstream kernel ${UPSTREAM_TAG} and bump to ${new_tag}"
+          git push origin main
+
+          # 6. Create and push tag
+          git tag -a "${new_tag}" -m "Release ${new_tag} (Official upstream kernel ${UPSTREAM_TAG})"
+          git push origin "${new_tag}"
+
+          # 7. Trigger full-platform release build workflow
+          echo "Triggering release workflow for ${new_tag}..."
+          gh workflow run release.yml -f release_tag="${new_tag}"
+          echo "✅ Triggered release.yml with release_tag=${new_tag}"
