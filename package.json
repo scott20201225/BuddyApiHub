@@ -1,7 +1,7 @@
 {
   "name": "buddy-api-hub",
   "productName": "BuddyApiHub",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "BuddyApiHub - WorkBuddy & CodeArts Multi-Protocol AI Gateway Desktop Client for macOS, Windows & Linux (OpenAI Chat/Responses, Anthropic Messages, Media APIs)",
   "main": "src/main/index.js",
   "author": "scott20201225 <scottchengmingfeng@outlook.com>",
