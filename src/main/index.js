@@ -1,4 +1,23 @@
 const { app, dialog } = require('electron');
+
+// Suppress EIO / EPIPE crashes when GUI app is running without an attached terminal
+if (process.stdout && process.stdout.on) {
+  process.stdout.on('error', (err) => {
+    if (err && (err.code === 'EIO' || err.code === 'EPIPE')) return;
+  });
+}
+if (process.stderr && process.stderr.on) {
+  process.stderr.on('error', (err) => {
+    if (err && (err.code === 'EIO' || err.code === 'EPIPE')) return;
+  });
+}
+process.on('uncaughtException', (err) => {
+  if (err && (err.code === 'EIO' || err.code === 'EPIPE')) return;
+  try {
+    console.error('[UncaughtException]', err);
+  } catch (_) {}
+});
+
 const BackendManager = require('./backend-manager');
 const WindowManager = require('./window-manager');
 const TrayManager = require('./tray-manager');

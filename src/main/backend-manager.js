@@ -215,15 +215,21 @@ class BackendManager {
     this.isManaged = true;
 
     this.childProcess.stdout.on('data', (data) => {
-      process.stdout.write(`[BuddyApiHub Core] ${data}`);
+      try {
+        process.stdout.write(`[BuddyApiHub Core] ${data}`);
+      } catch (_) {}
     });
 
     this.childProcess.stderr.on('data', (data) => {
-      process.stderr.write(`[BuddyApiHub Core Error] ${data}`);
+      try {
+        process.stderr.write(`[BuddyApiHub Core Error] ${data}`);
+      } catch (_) {}
     });
 
     this.childProcess.on('exit', (code, signal) => {
-      console.log(`[BackendManager] Backend process exited (code=${code}, signal=${signal})`);
+      try {
+        console.log(`[BackendManager] Backend process exited (code=${code}, signal=${signal})`);
+      } catch (_) {}
       this.childProcess = null;
     });
 

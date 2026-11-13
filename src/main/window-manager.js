@@ -52,7 +52,8 @@ class WindowManager {
       icon: this.iconPath,
       backgroundColor: '#0b1120',
       show: false,
-      fullscreenable: false, // Prevents creating a separate native macOS Space on maximize; turns the green button into Zoom (+)
+      fullscreen: false,
+      fullscreenable: false, // Disallow native fullScreen space; green button is zoom/maximize only
       maximizable: true,
       webPreferences: {
         nodeIntegration: false,
@@ -60,6 +61,22 @@ class WindowManager {
         preload: path.join(__dirname, '..', 'preload', 'index.js')
       }
     });
+
+    // Strictly enforce non-fullscreenable state
+    this.mainWindow.setFullScreenable(false);
+
+    // Prevent entering fullscreen mode via any shortcuts or web events
+    this.mainWindow.on('enter-full-screen', () => {
+      this.mainWindow.setFullScreen(false);
+      this.mainWindow.setFullScreenable(false);
+    });
+
+    if (this.mainWindow.webContents) {
+      this.mainWindow.webContents.on('enter-html-full-screen', () => {
+        this.mainWindow.setFullScreen(false);
+        this.mainWindow.setFullScreenable(false);
+      });
+    }
 
     // Handle external links in native system browser
     this.mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -75,6 +92,7 @@ class WindowManager {
       if (this.splashWindow && !this.splashWindow.isDestroyed()) {
         this.splashWindow.close();
       }
+      this.mainWindow.setFullScreenable(false);
       this.show();
     });
 
@@ -120,23 +138,16 @@ class WindowManager {
     if (this.mainWindow.isFullScreen()) {
       this.mainWindow.setFullScreen(false);
     }
+    this.mainWindow.setFullScreenable(false);
 
     if (this.mainWindow.isMinimized()) {
       this.mainWindow.restore();
     }
 
-    if (process.platform === 'darwin') {
-      // Pull window to current active desktop space and bring to front
-      this.mainWindow.setVisibleOnAllWorkspaces(true);
-      this.mainWindow.show();
-      this.mainWindow.focus();
-      this.mainWindow.setVisibleOnAllWorkspaces(false);
-      if (app.focus) {
-        app.focus({ steal: true });
-      }
-    } else {
-      this.mainWindow.show();
-      this.mainWindow.focus();
+    this.mainWindow.show();
+    this.mainWindow.focus();
+    if (process.platform === 'darwin' && app.focus) {
+      app.focus({ steal: true });
     }
   }
 
@@ -144,20 +155,12 @@ class WindowManager {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
 
     if (this.mainWindow.isFullScreen()) {
-      this.mainWindow.once('leave-full-screen', () => {
-        if (this.mainWindow && !this.mainWindow.isDestroyed()) {
-          this.mainWindow.hide();
-          if (process.platform === 'darwin' && app.dock) {
-            app.dock.hide();
-          }
-        }
-      });
       this.mainWindow.setFullScreen(false);
-    } else {
-      this.mainWindow.hide();
-      if (process.platform === 'darwin' && app.dock) {
-        app.dock.hide();
-      }
+    }
+    this.mainWindow.setFullScreenable(false);
+    this.mainWindow.hide();
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.hide();
     }
   }
 
