@@ -1,4 +1,4 @@
-const { app, Tray, Menu, clipboard, Notification, shell, nativeImage } = require('electron');
+const { app, Tray, Menu, clipboard, Notification, shell, nativeImage, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -17,15 +17,20 @@ class TrayManager {
     this.isMac = process.platform === 'darwin';
     this.trayIconPath = path.join(this.assetsDir, 'tray-icon.svg');
     this._menuIconCache = {};
+    this.lastIsRunning = true;
   }
 
   getTrayIcon() {
+    const isDark = nativeTheme.shouldUseDarkColors;
+    const iconColor = isDark ? '#ffffff' : '#333333';
     const svgPath = path.join(this.assetsDir, 'tray-icon.svg');
     if (fs.existsSync(svgPath)) {
       try {
         const { Resvg } = require('@resvg/resvg-js');
         const svg = fs.readFileSync(svgPath, 'utf8');
-        const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: 44 } });
+        // Adapt theme across macOS, Windows, Linux: white in dark mode, dark grey in light mode
+        const themedSvg = svg.replace(/black/g, iconColor);
+        const resvg = new Resvg(themedSvg, { fitTo: { mode: 'width', value: 44 } });
         const pngBuffer = resvg.render().asPng();
         const img = nativeImage.createFromBuffer(pngBuffer, { scaleFactor: 2.0 });
         if (this.isMac) {
@@ -48,8 +53,10 @@ class TrayManager {
   }
 
   getMenuIcon(name) {
-    if (this._menuIconCache[name]) {
-      return this._menuIconCache[name];
+    const isDark = nativeTheme.shouldUseDarkColors;
+    const cacheKey = `${name}_${isDark ? 'dark' : 'light'}`;
+    if (this._menuIconCache[cacheKey]) {
+      return this._menuIconCache[cacheKey];
     }
 
     const svgPath = path.join(this.menuAssetsDir, `${name}.svg`);
@@ -57,14 +64,16 @@ class TrayManager {
       try {
         const { Resvg } = require('@resvg/resvg-js');
         const svg = fs.readFileSync(svgPath, 'utf8');
-        // Render at 44px for Retina 2x sharpness inside a 22x22 pt menu row
-        const resvg = new Resvg(svg, { fitTo: { mode: 'width', value: 44 } });
+        const iconColor = isDark ? '#ffffff' : '#333333';
+        const themedSvg = svg.replace(/black/g, iconColor);
+        // Reduced by 1/3 from 44px to 30px buffer (15x15 pt logical) to align with menu font baseline
+        const resvg = new Resvg(themedSvg, { fitTo: { mode: 'width', value: 30 } });
         const pngBuffer = resvg.render().asPng();
         const img = nativeImage.createFromBuffer(pngBuffer, { scaleFactor: 2.0 });
         if (this.isMac) {
           img.setTemplateImage(true);
         }
-        this._menuIconCache[name] = img;
+        this._menuIconCache[cacheKey] = img;
         return img;
       } catch (e) {
         console.error(`Failed to render menu svg ${name}.svg:`, e);
@@ -78,7 +87,7 @@ class TrayManager {
       if (this.isMac) {
         img.setTemplateImage(true);
       }
-      this._menuIconCache[name] = img;
+      this._menuIconCache[cacheKey] = img;
       return img;
     }
     return null;
@@ -94,14 +103,26 @@ class TrayManager {
     this.tray.on('double-click', () => {
       this.windowManager.toggle();
     });
+
+    // Re-render tray icon and menu icons dynamically when system appearance changes
+    nativeTheme.on('updated', () => {
+      if (this.tray) {
+        this.tray.setImage(this.getTrayIcon());
+        this._menuIconCache = {};
+        this.updateMenu(this.lastIsRunning);
+      }
+    });
   }
 
   updateMenu(isRunning = true) {
+    this.lastIsRunning = isRunning;
     const statusText = isRunning ? `● 服务运行中 (端口: ${this.port})` : '○ 服务未运行';
+    const kernelVer = this.backendManager ? this.backendManager.getKernelVersion() : 'v2.1.2';
+    const versionLabel = `BuddyApiHub  v${app.getVersion()} (内核 ${kernelVer})`;
 
     const contextMenu = Menu.buildFromTemplate([
       {
-        label: 'BuddyApiHub  v1.0.0',
+        label: versionLabel,
         enabled: false
       },
       {
@@ -173,10 +194,11 @@ class TrayManager {
       },
       {
         label: '开机自动启动',
-        type: 'checkbox',
-        checked: app.getLoginItemSettings().openAtLogin,
-        click: (item) => {
-          app.setLoginItemSettings({ openAtLogin: item.checked });
+        icon: this.getMenuIcon(app.getLoginItemSettings().openAtLogin ? 'checkbox-checked' : 'checkbox-unchecked'),
+        click: () => {
+          const current = app.getLoginItemSettings().openAtLogin;
+          app.setLoginItemSettings({ openAtLogin: !current });
+          this.updateMenu(this.lastIsRunning);
         }
       },
       { type: 'separator' },

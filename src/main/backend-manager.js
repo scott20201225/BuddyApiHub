@@ -50,6 +50,24 @@ class BackendManager {
     this.pythonExecutable = this.detectPythonExecutable();
   }
 
+  getKernelVersion() {
+    const versionFile = path.join(this.activeCoreDir, 'version.json');
+    if (fs.existsSync(versionFile)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+        if (data.version) return data.version;
+      } catch (e) {}
+    }
+    const bundledVersionFile = path.join(this.bundledBackendDir, 'version.json');
+    if (fs.existsSync(bundledVersionFile)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(bundledVersionFile, 'utf8'));
+        if (data.version) return data.version;
+      } catch (e) {}
+    }
+    return 'v2.1.2';
+  }
+
   ensureCoreInitialized() {
     fs.mkdirSync(this.activeCoreDir, { recursive: true });
     const activeProxy = path.join(this.activeCoreDir, 'wb_proxy.py');

@@ -1,5 +1,7 @@
 {
-  "version": "v2.1.1",
-  "installedAt": "2026-11-12T21:15:00.000Z",
-  "source": "bundled"
+  "version": "v2.1.2",
+  "releaseTag": "v2.1.2",
+  "installedAt": "2026-11-13T03:03:48.333Z",
+  "source": "official-github-release",
+  "repo": "ardeyouxipianyi/workbuddy2api-hub"
 }

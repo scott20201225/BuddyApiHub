@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v1.0.0)'
-        required: false
-        default: 'v1.0.0'
+        description: 'Release tag strictly formatted as vX.Y.Z (e.g. v1.0.2)'
+        required: true
+        default: 'v1.0.2'
 
 permissions:
   contents: write
@@ -27,16 +27,33 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            tag="${INPUT_RELEASE_TAG:-v1.0.0}"
+            tag="${INPUT_RELEASE_TAG:-v1.0.1}"
           else
             tag="${GITHUB_REF_NAME}"
           fi
           echo "release_tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "Target release tag: ${tag}"
 
+  validate:
+    name: Validate tag
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate semver tag
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          tag="${RELEASE_TAG}"
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' is not a valid semver (expected vX.Y.Z[-prerelease][+build], matching marknote-pro standard)"
+            exit 1
+          fi
+
   build:
     name: Build (${{ matrix.name }})
-    needs: resolve
+    needs:
+      - resolve
+      - validate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -92,8 +109,6 @@ jobs:
 
       - name: Build target
         run: npm run ${{ matrix.script }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -115,6 +130,7 @@ jobs:
     name: Publish GitHub Release
     needs:
       - resolve
+      - validate
       - build
     runs-on: ubuntu-latest
     permissions:
@@ -154,8 +170,9 @@ jobs:
             echo "- **Linux**: x86_64 (\`x64\`) / AArch64 (\`arm64\`)"
             echo
             echo "### 说明"
-            echo "- 内嵌便携 Python 3.11，无需配置系统环境"
-            echo "- 支持系统托盘常驻与上游内核在线更新"
+            echo "- 每次构建自动拉取上游官方最新发布内核并集成"
+            echo "- 内嵌独立便携 Python 3.11 环境，开箱即用"
+            echo "- 系统托盘图标自适应深色/浅色主题"
             echo
             cat .github/release-notes/macos-unsigned-zh-CN.md
             echo
@@ -166,14 +183,22 @@ jobs:
             echo '```'
           } > release_body.md
 
-      - name: Publish Release to GitHub
+      - name: Create draft release with assets
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
+          prerelease: ${{ contains(needs.resolve.outputs.release_tag, '-') }}
           tag_name: ${{ needs.resolve.outputs.release_tag }}
           name: ${{ needs.resolve.outputs.release_tag }}
           body_path: release_body.md
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: |
             dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote draft to published release
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${RELEASE_TAG}" --draft=false --repo "${GITHUB_REPOSITORY}"
