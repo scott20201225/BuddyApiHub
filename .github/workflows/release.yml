@@ -177,7 +177,7 @@ jobs:
           {
             echo "## BuddyApiHub ${RELEASE_TAG}"
             echo
-            echo "基于 Electron 的 [workbuddy2api-hub](https://github.com/ardeyouxipianyi/workbuddy2api-hub) 桌面包装外壳。"
+            echo "Multi-Protocol AI Gateway Desktop Client (macOS, Windows & Linux)"
             echo
             echo "### 📦 支持平台与架构"
             echo "- **macOS**: Apple Silicon (\`arm64\`) / Intel (\`x64\`)"
@@ -185,9 +185,10 @@ jobs:
             echo "- **Linux**: x86_64 (\`x64\`) / AArch64 (\`arm64\`)"
             echo
             echo "### 说明"
-            echo "- 每次构建自动拉取上游官方最新发布内核并集成"
+            echo "- 原生跨平台桌面客户端，免终端命令与 Docker 部署"
             echo "- 内嵌独立便携 Python 3.11 环境，开箱即用"
-            echo "- 系统托盘图标自适应深色/浅色主题"
+            echo "- 全面兼容 OpenAI Chat / Responses / Anthropic Messages / 图像与视频多模态协议"
+            echo "- 系统托盘常驻，图标自适应深色/浅色主题"
             echo
             echo "### ⚠️ 免责声明 (Disclaimer)"
             echo "本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。"

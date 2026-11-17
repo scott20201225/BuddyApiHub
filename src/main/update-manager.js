@@ -9,7 +9,7 @@ class UpdateManager {
     this.backendManager = options.backendManager;
     this.trayManager = options.trayManager;
     this.windowManager = options.windowManager;
-    this.repo = options.repo || 'ardeyouxipianyi/workbuddy2api-hub';
+    this.repo = options.repo || 'scott20201225/BuddyApiHub';
     this.isChecking = false;
     this.isUpdating = false;
   }
@@ -258,7 +258,7 @@ class UpdateManager {
       const zip = new AdmZip(zipBuffer);
       zip.extractAllTo(stagingDir, true);
 
-      // Find inner folder (e.g. workbuddy2api-hub-2.1.1)
+      // Find inner folder (e.g. release-core-2.1.3)
       const subEntries = fs.readdirSync(stagingDir);
       let contentDir = stagingDir;
       for (const e of subEntries) {

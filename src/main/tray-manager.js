@@ -96,7 +96,7 @@ class TrayManager {
   setup() {
     const trayImage = this.getTrayIcon();
     this.tray = new Tray(trayImage);
-    this.tray.setToolTip('BuddyApiHub - WorkBuddy Multi-Protocol AI Gateway');
+    this.tray.setToolTip('BuddyApiHub - Multi-Protocol AI Gateway');
 
     this.updateMenu(true);
 
@@ -227,7 +227,7 @@ class TrayManager {
         applicationVersion: `v${app.getVersion()}`,
         version: `Kernel: ${kernelVer}`,
         copyright: 'MIT License',
-        credits: '基于上游 GitHub 仓库 (Based on upstream GitHub repository):\nhttps://github.com/ardeyouxipianyi/workbuddy2api-hub\n\n每 30 分钟自动与上游官方 Release 同步打包\n(Auto-synchronized every 30 minutes via GitHub Actions)\n\n免责声明 (Disclaimer):\n本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。'
+        credits: 'Multi-Protocol AI Gateway Desktop Client (macOS, Windows & Linux)\n\n免责声明 (Disclaimer):\n本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。'
       });
     }
   }
@@ -237,27 +237,18 @@ class TrayManager {
     const kernelVer = this.backendManager ? this.backendManager.getKernelVersion() : 'v2.1.3';
     const detailText = [
       '【关于本客户端 / About BuddyApiHub】',
-      '• 客户端定位：本软件是基于上游 GitHub 官方仓库（ardeyouxipianyi/workbuddy2api-hub）构建的跨平台多协议大模型网关客户端。',
-      '  不仅支持标准 OpenAI Chat Completions 协议，还全面支持 OpenAI Responses（Codex CLI）、Anthropic Claude Messages（Claude Code）以及多模态图像/视频生成等多种主流 API 协议格式。',
-      '  (This is a multi-protocol AI gateway desktop client based on upstream GitHub repo: ardeyouxipianyi/workbuddy2api-hub. It supports OpenAI Chat Completions, OpenAI Responses for Codex CLI, Anthropic Claude Messages for Claude Code, and Image/Video Generation APIs.)',
+      '• 客户端定位：本软件是开箱即用的跨平台多协议大模型网关客户端。',
+      '  全面支持 OpenAI Chat Completions、OpenAI Responses（Codex CLI）、Anthropic Claude Messages（Claude Code）以及多模态图像/视频生成等多种主流 API 协议格式。',
+      '  (This is a multi-protocol AI gateway desktop client. It supports OpenAI Chat Completions, OpenAI Responses for Codex CLI, Anthropic Claude Messages for Claude Code, and Image/Video Generation APIs.)',
       '',
       `• 当前版本：客户端 v${appVer} | 内置内核 ${kernelVer}`,
       `  (Current Versions: Client v${appVer} | Bundled Kernel ${kernelVer})`,
-      '',
-      '• 云端 30 分钟自动同步机制：',
-      '  本项目配置了 GitHub Actions 自动化流水线，每 30 分钟自动巡检上游官方仓库的最新 Release。一旦官方发布新版本，机器人将在几分钟内自动拉取最新源码、完成跨平台矩阵编译，并自动发布最新版本的安装包。',
-      '  (Automated 30-Minute Upstream Sync: A scheduled GitHub Actions workflow monitors the upstream repository every 30 minutes. Whenever a new official release is published, CI automatically synchronizes the latest code, builds all platform packages, and publishes a new release.)',
-      '',
-      '• 内核在线热更新：',
-      '  除了重新下载新版本外，客户端内置原子级热更新机制，无需重装即可在 2 秒内无缝拉取上游最新内核并原地热生效。',
-      '  (In-place Hot Updates: Users can also seamlessly hot-update the kernel in 2 seconds via the tray menu without reinstalling.)',
       '',
       '• ⚠️ 免责声明 (Disclaimer)：',
       '  本项目仅用于协议学习与个人开发测试，不提供任何商业服务或可用性担保。因使用非官方客户端产生的账号风控、限制或封禁由使用者自行承担，请优先使用官方客户端。',
       '  (This project is intended solely for protocol study and personal development/testing, without any commercial service or availability warranty. Any account risk control, restriction, or ban resulting from using unofficial clients is entirely the user\'s responsibility. Please prioritize using official clients.)',
       '',
       '• 开源协议 (License)：MIT License',
-      '• 上游 GitHub 仓库：https://github.com/ardeyouxipianyi/workbuddy2api-hub',
       '• 客户端 GitHub 仓库：https://github.com/scott20201225/BuddyApiHub'
     ].join('\n');
 
@@ -266,14 +257,12 @@ class TrayManager {
       title: '关于 BuddyApiHub / About BuddyApiHub',
       message: `BuddyApiHub v${appVer} (内核 ${kernelVer})`,
       detail: detailText,
-      buttons: ['确定 (OK)', '访问上游仓库 (Upstream)', '访问客户端仓库 (Client Repo)'],
+      buttons: ['确定 (OK)', '访问 GitHub 仓库 (GitHub Repo)'],
       defaultId: 0,
       cancelId: 0,
       noLink: true
     }).then(({ response }) => {
       if (response === 1) {
-        shell.openExternal('https://github.com/ardeyouxipianyi/workbuddy2api-hub');
-      } else if (response === 2) {
         shell.openExternal('https://github.com/scott20201225/BuddyApiHub');
       }
     });
