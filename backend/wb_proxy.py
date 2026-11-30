@@ -26,7 +26,7 @@ import heapq
 import http.client
 import io
 import ipaddress
-from collections import deque
+from collections import OrderedDict, deque
 import re
 import atexit
 import json
@@ -71,6 +71,7 @@ import urllib.request
 import uuid
 import wb_accounts
 import wb_activity
+import wb_audio
 import wb_atrest
 import wb_catalog
 import wb_codearts
@@ -80,11 +81,18 @@ import wb_logstore
 import wb_media
 import wb_media_client
 import wb_media_tasks
+import wb_model_gateway
+import wb_panel_settings
+import wb_minimax
+import wb_api_channels
+import wb_channel_accounts
+import wb_channels
 import wb_pool_media
 import wb_pool_scope
 import wb_pool_text
 import wb_pricing
 import wb_usage_io
+from wb_usage_board import UsageBoard
 import wb_settings
 import wb_webprompts
 import wb_tiers
@@ -97,6 +105,16 @@ import wb_probes
 import wb_updates
 import wb_update_request
 import wb_time
+import wb_external_api
+try:
+    import wb_panel_events
+except Exception:
+    # 面板实时流是可选能力：打包漏了这个模块时网关照常服务，只是首页没有实时
+    # 调用动画。钩子遍布请求路径，所以给一个空实现，免得每一处都判空。
+    class _NoPanelEvents(object):
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    wb_panel_events = _NoPanelEvents()
 IS_WINDOWS = os.name == "nt"
 
 
@@ -329,6 +347,10 @@ MEDIA_POST_PATHS = (
     "/v1/images/generations", "/images/generations",
     "/v1/images/edits", "/images/edits",
     "/v1/videos", "/videos",
+)
+AUDIO_POST_PATHS = (
+    "/v1/audio/speech", "/audio/speech",
+    "/v1/audio/transcriptions", "/audio/transcriptions",
 )
 #: 媒体请求体上限。改图的输入图是 data URL：8 MB 原图编码后约 10.7 MB，再包一层
 #: JSON 就逼近通用上限（默认 16 MB，还可能被 max_payload_mb 调小），而那条上限是
@@ -760,7 +782,7 @@ def backfill_media_prices():
             learned += 1
     # 生图没有任务表（同步调用），实扣只落在 usage.jsonl 里，也从那儿回填。
     try:
-        with open(USAGE_LOG, encoding="utf-8") as handle:
+        with _open_usage_or_file(mode="r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -1387,6 +1409,7 @@ USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "reasoning_tokens",
 # restart forces browsers to log in again.
 PANEL = wb_settings.PanelSessions()
 API_KEY_FILE_SET = False
+EXTERNAL_AUTH_REQUESTS = wb_external_api.AuthorizationRequests()
 def configured_keys():
     """Panel-managed API keys, always read fresh so panel edits apply at once."""
     try:
@@ -1530,7 +1553,9 @@ def row_realm(row):
             return acc.realm
     model = row.get("model")
     if model:
-        return detect_model_realm(model)
+        inferred = detect_model_realm(model)
+        # Rows without an explicit realm predate external text exits.
+        return "intl" if inferred == wb_minimax.ROUTE else inferred
     return "intl"
 
 
@@ -1681,10 +1706,17 @@ def _best_cached_tokens(usage):
     return 0
 
 
+def _workbuddy_usage_account(uid):
+    route = wb_model_gateway.current_route()
+    if route is not None and route.provider.realm not in ("cn", "intl"):
+        return None
+    return POOL.get(uid) if uid and POOL else None
+
+
 def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_ms=None, fp=None,
                 account=None, outcome="completed", key=None, effort=None,
                 requested_model=None, realm=None, proxy_slot=None, proxy_exit=None,
-                kind="chat", media=None):
+                kind="chat", media=None, request_id=None, status=None):
     """Record one finished request as exactly one JSONL row.
 
     A request without a usage block still gets a row (flagged usage_missing):
@@ -1723,6 +1755,10 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     }
     if requested_model and requested_model != model:
         row["requested_model"] = requested_model
+    if request_id:
+        row["request_id"] = request_id
+    if status is not None:
+        row["status"] = status
     if usage_missing:
         row["usage_missing"] = True
     row.update(fields)
@@ -1734,7 +1770,7 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
         row["proxy_slot"] = proxy_slot
     if proxy_exit:
         row["proxy_exit"] = proxy_exit
-    acc = POOL.get(account) if (account and POOL) else None
+    acc = _workbuddy_usage_account(account)
     row["realm"] = realm or (acc.realm if acc else CURRENT_REALM)
     # The refresher visits one account per tick, so on a large pool the cached
     # balance can be hours old; subtract this request's real cost at once so
@@ -1749,12 +1785,18 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None, gen_m
     # The price policy this request is measured against, stored as a reference
     # so the table can be de-duplicated and swept. A row written before the
     # table existed has no reference and falls back to the timeline.
-    if kind != "chat":
+    if kind == "web":
+        row["cost_policy"] = "web"
+    elif kind != "chat":
         # 媒体模型不在 chat 价目表里，current_policy_id() 会给一个 chat 的默认策略，
         # 那会让「按价目表统计」把媒体请求算进某个 chat 策略的样本里。
-        row["cost_policy"] = "media"
+        row["cost_policy"] = (
+            "media" if kind in ("image", "video") else "audio")
     else:
-        row["cost_policy"] = ("codearts:unpriced" if realm == "codearts"
+        route = wb_model_gateway.current_route()
+        pricing_realm = route.usage_realm if route else row["realm"]
+        row["cost_policy"] = (pricing_realm + ":unpriced"
+                              if pricing_realm in wb_channels.EXTERNAL_PRICE_REALMS
                               else wb_pricing.current_policy_id(model))
     # Only when the request had one: the panel shows a chip for rows that carry
     # the field, and a model without reasoning controls has nothing to report.
@@ -1806,7 +1848,7 @@ def record_upstream_usage(upstream, requested_model, usage, **kwargs):
         usage = finalize(usage)
     billed_model = getattr(upstream, "_wb_billed_model", requested_model)
     # 出口归因（#743）：每条完成行都带上响应对象的账号槽位与实际出口。
-    account = POOL.get(getattr(upstream, "_wb_account_uid", "")) if POOL else None
+    account = _workbuddy_usage_account(getattr(upstream, "_wb_account_uid", ""))
     if account is not None:
         kwargs.setdefault("proxy_slot", account.proxy_slot)
         kwargs.setdefault("proxy_exit", egress_exit(account.proxy))
@@ -1822,10 +1864,19 @@ def _persist_usage(row, fail_label):
     loads that file (every aggregate re-reads usage.jsonl), so the work was
     pure overhead on the request path. One append per request now.
     """
+    route = wb_model_gateway.current_route()
+    if route is not None:
+        row["route_id"] = route.provider.id
+        row["requested_model"] = route.public_model
+        row["upstream_model"] = row["model"]
+        row["realm"] = route.usage_realm
+    # 实时视图不等落盘：磁盘写失败时这一次调用照样有始有终（见 wb_panel_events）。
+    wb_panel_events.finish(row)
     try:
-        os.makedirs(USAGE_DIR, exist_ok=True)
-        with open(USAGE_LOG, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if not wb_usage_io.append_line(
+                USAGE_LOG, json.dumps(row, ensure_ascii=False),
+                lambda error: log("%s: %s" % (fail_label, error))):
+            return
         # The daily guard is evaluated on the next request. Let its cached fold
         # observe this row immediately instead of handing the same account a
         # request for up to _STATS_TTL seconds after it crossed the limit.
@@ -1860,7 +1911,7 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
 def record_error(model, status, message, elapsed_ms=None, account=None,
                  usage=None, stream=None, ttft_ms=None, gen_ms=None, fp=None,
                  outcome="failed", key=None, realm=None, proxy_slot=None,
-                 proxy_exit=None):
+                 proxy_exit=None, kind="chat", request_id=None):
     """Record one failed request as exactly one JSONL row.
 
     Passing the account uid records which account the request was bound to, so
@@ -1887,12 +1938,15 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
         "model": model,
         "error": True,
         "outcome": outcome,
+        "kind": kind,
         "status": status,
         "message": str(message)[:200],
         "elapsed_ms": elapsed_ms,
     }
     if stream is not None:
         row["stream"] = bool(stream)
+    if request_id:
+        row["request_id"] = request_id
     if ttft_ms is not None:
         row["ttft_ms"] = ttft_ms
     if gen_ms is not None:
@@ -1904,7 +1958,7 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
         row["realm"] = realm
     if account:
         row["account"] = account
-        acc = POOL.get(account) if POOL else None
+        acc = _workbuddy_usage_account(account)
         if not realm:
             row["realm"] = acc.realm if acc else CURRENT_REALM
     if proxy_slot:
@@ -1912,6 +1966,17 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
     if proxy_exit:
         row["proxy_exit"] = proxy_exit
     row["key"] = key or ""
+    if kind == "web":
+        row["cost_policy"] = "web"
+    elif kind != "chat":
+        row["cost_policy"] = (
+            "media" if kind in ("image", "video") else "audio")
+    else:
+        route = wb_model_gateway.current_route()
+        pricing_realm = route.usage_realm if route else row.get("realm")
+        row["cost_policy"] = (pricing_realm + ":unpriced"
+                              if pricing_realm in wb_channels.EXTERNAL_PRICE_REALMS
+                              else wb_pricing.current_policy_id(model))
     _persist_usage(row, "error persist failed")
     dur = f" {elapsed_ms:.0f}ms" if elapsed_ms is not None else ""
     # 账号与终态也带上看板日志。上面那段本来就把 account 写进了 JSONL，但日志
@@ -1921,7 +1986,7 @@ def record_error(model, status, message, elapsed_ms=None, account=None,
     egress_tag = (f" slot={proxy_slot} egress={proxy_exit}"
                   if proxy_slot or proxy_exit else "")
     log(f"request error: model={model}{dur}{acc_tag}{egress_tag} status={status} outcome={outcome} msg={str(message)[:180]}",
-        level="ERROR", tag="chat")
+        level="ERROR", tag=kind)
     return row
 def _pct(values, q):
     """Nearest-rank percentile (no interpolation) - good enough for latency."""
@@ -2483,7 +2548,7 @@ def _perf_fold(state):
     offset = state["offset"]
     pending_raw = None
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -2634,13 +2699,13 @@ def _log_complete_frontier(path=None):
     """
     path = path or USAGE_LOG
     try:
-        size = os.path.getsize(path)
+        size = _usage_log_key()[0] if path == USAGE_LOG else os.path.getsize(path)
     except OSError:
         return 0
     chunk = 256 * 1024
     pos = size
     try:
-        with open(path, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             while pos > 0:
                 step = min(chunk, pos)
                 pos -= step
@@ -2663,13 +2728,13 @@ def _perf_rebuild(key, sample, realm, since, until):
     raw_lines = _tail_lines(USAGE_LOG, sample)
     frontier = _log_complete_frontier()
     try:
-        size = os.path.getsize(USAGE_LOG)
+        size = _usage_log_key()[0]
     except OSError:
         size = 0
     pending_raw = None
     if size > frontier:
         try:
-            with open(USAGE_LOG, "rb") as fh:
+            with _open_usage_or_file() as fh:
                 fh.seek(frontier)
                 pending_raw = fh.read()
         except OSError:
@@ -2796,46 +2861,35 @@ def _scan_daily_usage(offset, state):
     this read raced the writer.
     """
     midnight = _local_midnight()
-    with open(USAGE_LOG, encoding="utf-8") as fh:
-        fh.seek(offset)
-        while True:
-            pos = fh.tell()
-            line = fh.readline()
-            if not line:
-                break
-            if not line.endswith("\n"):
-                return state, pos
-            offset = fh.tell()
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except Exception:
-                continue
-            if (row.get("at") or 0) < midnight:
-                continue
-            # Same rule as the analytics scan: a client cancellation is not a
-            # consumed request, and its token counts are incomplete.
-            if row_outcome(row) == "client_aborted":
-                continue
-            tokens = row.get("total_tokens") or 0
-            # key 维度累加必须先于 uid 判空：400 失败行没有 account 字段
-            # （全库仅 24.3% 的失败行带账号），但它一定有 key。
-            kid = row.get("key")
-            if kid:
-                state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
-            uid = row.get("account")
-            if not uid:
-                continue
-            state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
-            credit = row.get("credit") or 0
-            if credit:
-                state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
-            mid = row.get("model")
-            if mid:
-                per = state["models"].setdefault(uid, {})
-                per[mid] = per.get(mid, 0) + tokens
+    if not wb_usage_io.log_key(USAGE_LOG)[0]:
+        if not os.path.isfile(USAGE_LOG):
+            raise FileNotFoundError(USAGE_LOG)
+
+    def fold(row):
+        if (row.get("at") or 0) < midnight or row_outcome(row) == "client_aborted":
+            return
+        tokens = row.get("total_tokens") or 0
+        # Count key usage even if the request failed before selecting an account.
+        kid = row.get("key")
+        if kid:
+            state["keytokens"][kid] = state["keytokens"].get(kid, 0) + tokens
+        uid = row.get("account")
+        if not uid:
+            return
+        state["tokens"][uid] = state["tokens"].get(uid, 0) + tokens
+        credit = row.get("credit") or 0
+        if credit:
+            state["credits"][uid] = state["credits"].get(uid, 0.0) + credit
+        mid = row.get("model")
+        if mid:
+            per = state["models"].setdefault(uid, {})
+            per[mid] = per.get(mid, 0) + tokens
+
+    offset, error = _scan_usage_from(
+        offset, fold, skip_raw=lambda raw: _line_outside_window_bytes(raw, midnight, None),
+        bounds=(midnight, None))
+    if error is not None:
+        raise error
     return state, offset
 
 
@@ -4217,14 +4271,36 @@ def credits_is_free(value):
     return str(value or "").strip().lower() in ("x0.00", "x0", "0", "0.00")
 
 
-def free_models_by_realm():
-    """realm -> set of model ids the catalogue marks free ("x0.00").
+def model_id_is_free(mid, item=None):
+    """True when this model costs nothing.
 
-    Built from the bundled snapshot, the desktop cache file, and the live
-    ``_models_cache`` entry when it exists - all local reads, no network - and
-    cached for a minute so the request path pays nothing. The daily credit
-    guard uses it to tell paid models from free ones, per realm: the same id
-    can be free on one exit and paid on the other.
+    A known price always wins: ``credits: x0.30`` is paid even if the id ends
+    in ``free`` - the operator's low-credit guard must not be bypassed by a
+    misleading name. Only when the price is missing/unparsable does the
+    ``free`` suffix come in: upstream names its zero-cost tiers that way
+    (``hy4flash-free``, ``hy4free``) and those ids are not always present in
+    the priced catalogue, so relying on ``credits`` alone left them out of the
+    free set and a paid balance blocked a free request.
+    """
+    credits = (item or {}).get("credits")
+    if credits_is_free(credits):
+        return True
+    if str(credits or "").strip():
+        # 明确写了价格但不是免费：付费判定优先于任何名称推断。
+        return False
+    return str(mid or "").strip().lower() in wb_accounts.CONFIRMED_FREE_MODEL_IDS
+
+
+def free_models_by_realm():
+    """realm -> set of model ids that cost nothing ("x0.00" or confirmed free).
+
+    Built in precedence order: ``CONFIRMED_FREE_MODEL_IDS`` -> bundled static
+    snapshot -> desktop cache file -> live ``_models_cache`` - all local
+    reads, no network - and cached for a minute so the request path pays
+    nothing. An explicit non-zero price in a higher layer removes the model
+    from the free set even if a lower layer or the confirmed list included it.
+    The daily credit guard uses it to tell paid models from free ones, per
+    realm: the same id can be free on one exit and paid on the other.
     """
     now = time.time()
     data = _free_models_cache.get("data")
@@ -4233,25 +4309,33 @@ def free_models_by_realm():
     out = {}
     for realm, source in (("intl", getattr(wb_catalog, "STATIC_INTL_MODELS", [])),
                           ("cn", getattr(wb_catalog, "STATIC_CN_MODELS", []))):
-        free = set()
+        by_lower = {mid.lower(): mid
+                    for mid in wb_accounts.CONFIRMED_FREE_MODEL_IDS}
+
+        def _apply(mid, item):
+            key = str(mid or "").strip()
+            low = key.lower()
+            if not low:
+                return
+            credits = item.get("credits") if isinstance(item, dict) else None
+            if credits_is_free(credits):
+                by_lower[low] = key
+            elif str(credits or "").strip():
+                by_lower.pop(low, None)
+
         for item in source or []:
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or "").strip()
-            if mid and credits_is_free(item.get("credits")):
-                free.add(mid)
+            if isinstance(item, dict):
+                _apply(item.get("id"), item)
         cached = read_cached_remote_catalog(realm)
         if cached:
             for mid, item in (cached[1] or {}).items():
-                if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                    free.add(str(mid))
+                _apply(mid, item)
         # The live /v3/config result can contain a newly free model that neither
         # the bundled snapshot nor the desktop cache file knows yet (hy4free).
         live = (_models_cache.get(realm) or {}).get("data") or []
         for mid, item in live:
-            if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                free.add(str(mid))
-        out[realm] = free
+            _apply(mid, item)
+        out[realm] = set(by_lower.values())
     _free_models_cache.update({"at": now, "data": out})
     return out
 
@@ -4402,6 +4486,23 @@ _EMPTY_POLICIES = {}
 _EMPTY_TIMELINE = []
 
 
+def _open_usage_or_file(path=None, mode="rb", encoding=None):
+    path = path or USAGE_LOG
+    if path != USAGE_LOG:
+        return open(path, mode, encoding=encoding)
+    if not wb_usage_io.has_archive(path):
+        try:
+            handle = open(path, mode, encoding=encoding) if encoding else open(path, mode)
+        except FileNotFoundError:
+            if not wb_usage_io.has_archive(path):
+                raise
+        else:
+            if not wb_usage_io.has_archive(path):
+                return handle
+            handle.close()
+    return wb_usage_io.open_log(path, mode, encoding)
+
+
 def _usage_log_key(path=None):
     """(size, device, inode) of the usage log, or a zero key when it is gone.
 
@@ -4417,7 +4518,9 @@ def _usage_log_key(path=None):
     event journal with the same rule.
     """
     try:
-        info = os.stat(path or USAGE_LOG)
+        if path is None or path == USAGE_LOG:
+            return wb_usage_io.log_key(USAGE_LOG)
+        info = os.stat(path)
         return (info.st_size, info.st_dev, info.st_ino)
     except OSError:
         return (0, 0, 0)
@@ -4455,7 +4558,7 @@ def _log_tail_signature(offset, path=None):
     if offset <= 0:
         return b""
     try:
-        with open(path or USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             start = max(0, offset - _TAIL_SIGNATURE)
             fh.seek(start)
             return fh.read(offset - start)
@@ -4872,7 +4975,63 @@ def _realm_fold_reproducible(disk):
     return pool == disk
 
 
-def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None):
+_usage_scan_local = threading.local()
+
+
+def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None,
+                     bounds=None):
+    is_usage = path is None or path == USAGE_LOG
+    batch = getattr(_usage_scan_local, "batch", None) if is_usage else None
+    if batch is not None:
+        ceiling, parsed, boundaries = batch
+        stop_at = ceiling if stop_at is None else min(ceiling, stop_at)
+        if skip is None and skip_raw is None and bounds is None and offset < stop_at:
+            if stop_at - offset > _BOARD_SCAN_BYTES:
+                key = offset, stop_at
+                if key not in boundaries:
+                    boundaries[key] = wb_usage_io.scan_boundary(
+                        USAGE_LOG, offset, stop_at, _BOARD_SCAN_BYTES)
+                stop_at = boundaries[key]
+            key = offset, stop_at
+            if key not in parsed:
+                rows = []
+                end, error = _read_usage_rows(offset, None, stop_at, capture=rows)
+                parsed[key] = rows, end, error
+            rows, end, error = parsed[key]
+            for row_end, row in rows:
+                try:
+                    fold(row)
+                except Exception as exc:
+                    return row_end, exc
+            return end, error
+    if is_usage and bounds is not None and wb_usage_io.has_archive(USAGE_LOG):
+        end = offset
+        span = None
+        for begin, finish in wb_usage_io.iter_blocks(
+                USAGE_LOG, *bounds, offset=offset, stop_at=stop_at):
+            if finish <= offset:
+                continue
+            begin = max(offset, begin)
+            if stop_at is not None:
+                if begin >= stop_at:
+                    break
+                finish = min(stop_at, finish)
+            if span is not None and span[1] == begin:
+                span = span[0], finish
+                continue
+            if span is not None:
+                end, error = _read_usage_rows(span[0], fold, span[1], skip, skip_raw)
+                if error is not None:
+                    return end, error
+            span = begin, finish
+        if span is not None:
+            return _read_usage_rows(span[0], fold, span[1], skip, skip_raw)
+        return end, None
+    return _read_usage_rows(offset, fold, stop_at, skip, skip_raw, path)
+
+
+def _read_usage_rows(offset, fold, stop_at=None, skip=None, skip_raw=None, path=None,
+                     capture=None):
     """Fold every row past `offset` into `fold(row)`; returns (offset, error).
 
     The offset handed back is the end of the last row the pass got through.
@@ -4915,7 +5074,7 @@ def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=
     if stop_at is not None and offset >= stop_at:
         return offset, None
     try:
-        with open(path or USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             fh.seek(offset)
             while True:
                 if stop_at is not None and offset >= stop_at:
@@ -4960,7 +5119,10 @@ def _scan_usage_from(offset, fold, stop_at=None, skip=None, skip_raw=None, path=
                     offset = end
                     continue
                 try:
-                    fold(row)
+                    if capture is None:
+                        fold(row)
+                    else:
+                        capture.append((end, row))
                 except Exception as exc:
                     return end, exc
                 offset = end
@@ -5339,6 +5501,14 @@ def _usage_snap_state_cold(r, pricing_on):
     return _usage_snap_state[r]["offset"] <= 0
 
 
+def _fold_snapshot_state(row, state, r, pricing_on, pricing):
+    day = _usage_day_bucket(state, row, r, _day_snapshot_bucket)
+    hour = None if day is None else _usage_hour_bucket(state, row, day)
+    extras = () if day is None else ((day,) if hour is None else (day, hour))
+    _fold_usage_snapshot(row, state["snap"], r, None, None, pricing_on,
+                         also=extras, pricing=pricing, priced=state["pricing"])
+
+
 def _usage_snap_state_ready(r, pricing_on):
     """把 `r` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
 
@@ -5353,16 +5523,8 @@ def _usage_snap_state_ready(r, pricing_on):
     state = _usage_snap_state[r]
     priced = state["pricing"]
 
-    def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那个小时的小时桶。
-        # 过滤与算价在 _fold_usage_snapshot 里只做一次。
-        day = _usage_day_bucket(state, row, r, _day_snapshot_bucket)
-        hour = None if day is None else _usage_hour_bucket(state, row, day)
-        extras = () if day is None else ((day,) if hour is None else (day, hour))
-        _fold_usage_snapshot(row, state["snap"], r, None, None, pricing_on,
-                             also=extras, pricing=pricing, priced=priced)
-
-    offset, error = _scan_usage_from(state["offset"], fold)
+    offset, error = _scan_usage_from(state["offset"], lambda row:
+        _fold_snapshot_state(row, state, r, pricing_on, pricing))
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
@@ -5431,7 +5593,8 @@ def _scan_usage_snapshot_window(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                  until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     return snap
@@ -5571,6 +5734,31 @@ def _usage_snapshot_window_from_hours(r, since, until, pricing_on):
     return snap
 
 
+def _usage_day_window_parts(state, since, until):
+    """Full local days and inclusive partial edges in a covered window."""
+    if not since or not _usage_day_buckets_enabled():
+        return None
+    try:
+        first = _local_day_key(since)
+        last = _local_day_key(until) if until is not None else None
+        if first == last or not _days_cover(state, first):
+            return None
+        next_day = _local_midnight(since, -1)
+        last_start = _day_key_start(last) if last is not None else None
+        if not next_day > since or (last_start is not None and last_start > until):
+            return None
+        whole = [state["days"][key] for key in sorted(state["days"])
+                 if key > first and (last is None or key < last)]
+        if not whole:
+            return None
+        edges = [(since, math.nextafter(next_day, -math.inf))]
+        if last is not None:
+            edges.append((last_start, until))
+        return whole, edges
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _usage_snapshot_window(r, since, until, pricing_on=None):
     """窗口半快照：对齐窗口由日桶/小时桶相加，其余保持整段扫描。
 
@@ -5616,6 +5804,14 @@ def _usage_snapshot_window(r, since, until, pricing_on=None):
     return _scan_usage_snapshot_window(r, since, until, pricing_on)
 
 
+def _usage_account_map():
+    accounts = {a.uid: {"nickname": a.nickname, "realm": a.realm}
+                for a in POOL.accounts} if POOL else {}
+    for realm, entries in wb_channel_accounts.public_accounts(ACCOUNTS_DIR).items():
+        accounts.update({a["uid"]: {"nickname": a["name"], "realm": realm} for a in entries})
+    return accounts
+
+
 def _usage_snapshot_uncached(realm=None, since=None, until=None):
     # None means every realm; usage_snapshot() has already mapped "all"
     # onto it, so the filter below is simply skipped.
@@ -5638,7 +5834,7 @@ def _usage_snapshot_uncached(realm=None, since=None, until=None):
     # Cost figures are CNY; the panel divides by this rate to show USD
     # without a round trip.
     snap["usd_cny"] = wb_pricing.usd_cny()
-    snap["accounts_map"] = {a.uid: {"nickname": a.nickname, "realm": a.realm} for a in POOL.accounts} if POOL else {}
+    snap["accounts_map"] = _usage_account_map()
     snap["account"] = {
         "uid": (rep.uid if rep else ""),
         "domain": (rep.domain if rep else ""),
@@ -5669,7 +5865,7 @@ def _tail_lines(path, max_lines, chunk=256 * 1024):
     """
     lines = []
     try:
-        with open(path, "rb") as fh:
+        with _open_usage_or_file(path) as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             buf = b""
@@ -5940,61 +6136,48 @@ def _usage_timeseries_scan(realm, lo, hi, step):
     # 逐条一致（键唯一，堆的替换规则与稳定排序的取舍等价）。
     credits = []
     credit_seq = 0
-    try:
-        with open(USAGE_LOG, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                # Cheap window test first: a day or week window covers a small
-                # slice of a multi-day log, and the json.loads this skips is
-                # what made a cold scan expensive. A line the check cannot read
-                # exactly falls through to the full parse and the full test
-                # below, so a skipped row is always one the parse would have
-                # skipped as well - same output, fewer parses.
-                if _line_outside_window(line, lo, hi):
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if realm and not row_matches_realm(row, realm):
-                    continue
-                at = row.get("at") or 0
-                if at < lo or at > hi:
-                    continue
-                key = int((at - origin) // step)
-                bucket = buckets.setdefault(key, {
-                    "at": origin + key * step, "requests": 0, "errors": 0,
-                    "prompt_tokens": 0, "completion_tokens": 0,
-                    "reasoning_tokens": 0, "cached_tokens": 0,
-                    "total_tokens": 0, "credit": 0.0,
-                })
-                outcome = row_outcome(row)
-                if outcome == "completed":
-                    bucket["requests"] += 1
-                    for field in ("prompt_tokens", "completion_tokens",
-                                  "reasoning_tokens", "cached_tokens",
-                                  "total_tokens"):
-                        bucket[field] += (row.get(field) or 0)
-                else:
-                    bucket["errors"] += 1
-                credit = row.get("credit") or 0
-                if outcome != "client_aborted":
-                    bucket["credit"] += credit
-                if credit > 0:
-                    seq = -credit_seq
-                    credit_seq += 1
-                    if len(credits) < _SERIES_CREDITS_KEEP:
-                        heapq.heappush(credits,
-                                       (at, seq, _series_credit_entry(at, row)))
-                    elif (at, seq) > (credits[0][0], credits[0][1]):
-                        heapq.heapreplace(credits,
-                                          (at, seq, _series_credit_entry(at, row)))
-    except FileNotFoundError:
-        pass
-    except Exception as exc:
-        log("usage timeseries read failed: %s" % exc)
+    def fold(row):
+        nonlocal credit_seq
+        if realm and not row_matches_realm(row, realm):
+            return
+        at = row.get("at") or 0
+        if at < lo or at > hi:
+            return
+        key = int((at - origin) // step)
+        bucket = buckets.setdefault(key, {
+            "at": origin + key * step, "requests": 0, "errors": 0,
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "reasoning_tokens": 0, "cached_tokens": 0,
+            "total_tokens": 0, "credit": 0.0,
+        })
+        outcome = row_outcome(row)
+        if outcome == "completed":
+            bucket["requests"] += 1
+            for field in ("prompt_tokens", "completion_tokens",
+                          "reasoning_tokens", "cached_tokens",
+                          "total_tokens"):
+                bucket[field] += (row.get(field) or 0)
+        else:
+            bucket["errors"] += 1
+        credit = row.get("credit") or 0
+        if outcome != "client_aborted":
+            bucket["credit"] += credit
+        if credit > 0:
+            seq = -credit_seq
+            credit_seq += 1
+            if len(credits) < _SERIES_CREDITS_KEEP:
+                heapq.heappush(credits,
+                               (at, seq, _series_credit_entry(at, row)))
+            elif (at, seq) > (credits[0][0], credits[0][1]):
+                heapq.heapreplace(credits,
+                                  (at, seq, _series_credit_entry(at, row)))
+
+    _, error = _scan_usage_from(
+        0, fold, skip=lambda line: _line_outside_window(line, lo, hi),
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, lo, hi),
+        bounds=(lo, hi))
+    if error is not None:
+        log("usage timeseries read failed: %s" % error)
     # 堆里就是窗口内的前 50 条；按同一把键排出（键唯一，等于旧实现的稳定
     # 排序结果：at 倒序、同 at 保持日志顺序）。
     credits.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -6131,7 +6314,7 @@ def _count_usage_scan(state):
     """
     offset = state["offset"]
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -6420,7 +6603,7 @@ def _recent_index_extend(state):
         return False
     offset = state["size"]
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(offset)
             while True:
                 raw = fh.readline()
@@ -6774,7 +6957,7 @@ def _recent_index_read(start, realm, skip, take):
     rows = []
     seen = 0
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(start)
             buf = b""
             while len(rows) < take:
@@ -6823,7 +7006,7 @@ def _recent_backward_page(realm, page, limit):
     matching = []
     chunk = 256 * 1024
     try:
-        with open(USAGE_LOG, "rb") as fh:
+        with _open_usage_or_file() as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             buf = b""
@@ -6867,12 +7050,33 @@ def _recent_backward_page(realm, page, limit):
 # 覆盖）。给个上限是为了让下拉框点下去永远有回应：命中率极低的组合（例如某个早已
 # 删掉的账号）也不会把整个 1GB 的日志读一遍。
 RECENT_FILTER_SCAN_ROWS = int(os.environ.get("WB_RECENT_FILTER_SCAN", "20000") or 20000)
+RECENT_QUERY_MAX = 128
 
 
-def _recent_scan_filtered(realm, need, filters, scan_cap=None):
+def _recent_search(query):
+    account_ids = {uid for uid, item in _usage_account_map().items()
+                   if query in _mask_text(str(item.get("nickname") or "")).casefold()}
+    key_ids = {str(item["id"]) for item in configured_keys()
+               if item.get("id") and query in _mask_text(str(item.get("name") or "")).casefold()}
+
+    def matches(row):
+        if str(row.get("account") or "") in account_ids or str(row.get("key") or "") in key_ids:
+            return True
+        return any(query in str(row.get(field) or "").casefold()
+                   for field in ("model", "requested_model", "upstream_model", "account", "key"))
+
+    return matches
+
+
+def _recent_cursor(offset, identity):
+    fingerprint = hashlib.sha256(repr((USAGE_LOG, offset, identity)).encode("utf-8")).hexdigest()[:16]
+    return "%d.%s" % (offset, fingerprint)
+
+
+def _recent_scan_filtered(realm, need, filters, search=None, before=None):
     """从尾部往回读，收集至多 need 条命中行（按需过滤）。
 
-    返回 (rows, scanned, truncated)：
+    返回 (rows, scanned, truncated, older_offset)：
       * rows 与不带过滤时的顺序一致（新的在前）；
       * scanned 是真正检查过的行数；
       * truncated 表示「还没读到文件头就停了」——要么凑够了 need 条，要么撞到
@@ -6884,15 +7088,18 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
     """
     if need < 1:
         need = 1
-    if scan_cap is None:
-        scan_cap = RECENT_FILTER_SCAN_ROWS
+    scan_cap = max(1, RECENT_FILTER_SCAN_ROWS)
     matching = []
     scanned = 0
     truncated = False
+    older_offset = None
     chunk = 256 * 1024
     try:
-        with open(USAGE_LOG, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
+        with _open_usage_or_file() as fh:
+            if before is None:
+                fh.seek(0, os.SEEK_END)
+            else:
+                fh.seek(before)
             pos = fh.tell()
             buf = b""
             stop = False
@@ -6901,9 +7108,12 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
                 pos -= step
                 fh.seek(pos)
                 buf = fh.read(step) + buf
+                line_end = pos + len(buf)
                 parts = buf.split(b"\n")
                 buf = parts[0]
                 for raw in reversed(parts[1:]):
+                    row_end = line_end
+                    line_end -= len(raw) + 1
                     st = raw.strip()
                     if not st:
                         continue
@@ -6911,14 +7121,17 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
                         item = json.loads(st.decode("utf-8", "replace"))
                     except Exception:
                         continue
+                    if not isinstance(item, dict):
+                        continue
                     if scanned >= scan_cap:
                         truncated = True
+                        older_offset = row_end
                         stop = True
                         break
                     scanned += 1
                     if realm and not row_matches_realm(item, realm):
                         continue
-                    if recent_filter_match(item, **filters):
+                    if recent_filter_match(item, **filters) and (search is None or search(item)):
                         matching.append(item)
                         if len(matching) >= need:
                             truncated = True
@@ -6929,16 +7142,21 @@ def _recent_scan_filtered(realm, need, filters, scan_cap=None):
                     item = json.loads(buf.strip().decode("utf-8", "replace"))
                 except Exception:
                     item = None
-                if item is not None and scanned < scan_cap:
-                    scanned += 1
-                    if ((not realm or row_matches_realm(item, realm))
-                            and recent_filter_match(item, **filters)):
-                        matching.append(item)
+                if isinstance(item, dict):
+                    if scanned >= scan_cap:
+                        truncated = True
+                        older_offset = len(buf)
+                    else:
+                        scanned += 1
+                        if ((not realm or row_matches_realm(item, realm))
+                                and recent_filter_match(item, **filters)
+                                and (search is None or search(item))):
+                            matching.append(item)
     except FileNotFoundError:
         pass
     except Exception as exc:
         log("recent filtered read failed: %s" % exc)
-    return matching, scanned, truncated
+    return matching, scanned, truncated, older_offset
 
 
 def recent_filter_match(item, account=None, model=None, key=None, outcome=None):
@@ -6967,8 +7185,50 @@ def recent_filter_match(item, account=None, model=None, key=None, outcome=None):
     return True
 
 
+_recent_reply_lock = threading.Lock()
+_recent_replies = OrderedDict()
+
+
+def _recent_reply_stamp(searching=False):
+    pricing = _pricing_inputs()
+    return (USAGE_LOG, wb_usage_io.log_key(USAGE_LOG), wb_usage_io.active_stamp(USAGE_LOG),
+            _realm_inputs(), wb_usage_io.active_stamp(wb_settings.settings_path(ACCOUNTS_DIR)),
+            tuple(_object_digest(item) for item in pricing) if pricing else None,
+            wb_pricing.usd_cny(), _recent_index_enabled(), RECENT_FILTER_SCAN_ROWS,
+            _object_digest(_usage_account_map()) if searching else None)
+
+
+def _versioned_recent_reply(query_key, revision):
+    # Resolve a stable response body before publishing its version. Never
+    # hold the page cache lock across an index rebuild or a filtered scan.
+    try:
+        stamp = _recent_reply_stamp(searching=len(query_key) > 7 and bool(query_key[7]))
+    except OSError:
+        stamp = None
+    now = time.monotonic()
+    with _recent_reply_lock:
+        cached = _recent_replies.get(query_key)
+        if (stamp is not None and cached is not None and stamp == cached[0]
+                and now - cached[1] < 15):
+            _recent_replies.move_to_end(query_key)
+            payload = cached[2]
+            if revision == payload["revision"]:
+                return {"revision": revision, "unchanged": True}
+            return payload
+    payload = _redact_account_names(recent_usage(*query_key))
+    version = hashlib.sha256(json.dumps(
+        payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()[:32]
+    payload["revision"] = version
+    with _recent_reply_lock:
+        _recent_replies[query_key] = stamp, now, payload
+        _recent_replies.move_to_end(query_key)
+        while len(_recent_replies) > 16:
+            _recent_replies.popitem(last=False)
+    return {"revision": version, "unchanged": True} if revision == version else payload
+
+
 def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=None,
-                 outcome=None):
+                 outcome=None, q=None, before=None):
     """Paginated rows from the tail of the log (page 1 is latest).
 
     Reading backward in chunks keeps this in the millisecond range while
@@ -6978,10 +7238,9 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
     扫描，读取量是页大小量级；索引答不了就整段退回 _recent_backward_page()，
     两条路的输出逐字相同。
 
-    account / model / key / outcome 是面板「请求列表」的四个过滤下拉。带任一条件
-    时走 _recent_scan_filtered()：从尾部边读边匹配，读够 page*limit 条命中就停。
+    account / model / key / outcome / q 都在日志层过滤。多取一条命中确认还有下一页。
     响应里额外给出 scanned（检查过多少行）与 total_exact（total 是不是下界），
-    面板据此把「共 N 条」写成「已扫描 M 行 · 命中 N 条」，不假装自己知道全量。
+    撞扫描上限时 older_cursor 指向下一段，供面板继续查找更早的记录。
     """
     try:
         limit = max(1, int(limit))
@@ -7001,17 +7260,30 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
         filters["key"] = str(key)
     if outcome:
         filters["outcome"] = str(outcome)
+    query = str(q or "").strip()[:RECENT_QUERY_MAX].casefold()
+    search = _recent_search(query) if query else None
     scanned = None
     total_exact = True
-    if filters:
-        matches, scanned, truncated = _recent_scan_filtered(realm, page * limit, filters)
+    older_cursor = None
+    history_reset = False
+    if filters or search:
+        size, *identity = wb_usage_io.log_key(USAGE_LOG)
+        offset = None
+        if before:
+            if re.fullmatch(r"[0-9]{1,20}\.[0-9a-f]{16}", before):
+                candidate = int(before.split(".", 1)[0])
+                if 0 < candidate <= size and before == _recent_cursor(candidate, identity):
+                    offset = candidate
+            if offset is None:
+                history_reset = True
+                page = 1
+        matches, scanned, truncated, older_offset = _recent_scan_filtered(
+            realm, page * limit + 1, filters, search, offset)
+        if older_offset is not None:
+            older_cursor = _recent_cursor(older_offset, identity)
         total = len(matches)
         total_exact = not truncated
         total_pages = max(1, (total + limit - 1) // limit)
-        # 截断时最后一条命中的行后面可能还藏着更多：多给一页，让「下一页」把
-        # 剩下的读出来；读不满一页时前端就知道到头了。
-        if truncated and total and total % limit == 0:
-            total_pages += 1
         page = min(page, total_pages)
         start_idx = (page - 1) * limit
         page_rows = matches[start_idx:start_idx + limit]
@@ -7076,9 +7348,11 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
         "rows": page_rows,
         # 过滤口径回显：面板据此写「已扫描 M 行 · 命中 N 条」，total_exact=False
         # 时 total 只是下界（还没读到文件头就停下来了）。
-        "filters": filters or None,
+        "filters": ({**filters, "q": str(q).strip()[:RECENT_QUERY_MAX]} if query else filters) or None,
         "scanned": scanned,
         "total_exact": total_exact,
+        **({"older_cursor": older_cursor} if older_cursor else {}),
+        **({"history_reset": True} if history_reset else {}),
     }
 POOL = None
 # Dispatch views over the one shared AccountPool. The pool owns credentials,
@@ -7118,7 +7392,26 @@ def _bind_pools():
     else:
         TEXTS = wb_pool_text.TextPool(POOL, log=log)
         MEDIAS = wb_pool_media.MediaPool(POOL, log=log)
+    _install_web_gateway()
     return TEXTS, MEDIAS
+
+
+def _install_web_gateway():
+    """把账号池交给 web 网关。
+
+    子包不 import wb_proxy（会循环，且 ``POOL`` 在 main 里才赋值），
+    所以注入是唯一方向；POOL 被替换时这里会重新构造一个 registry。
+    """
+    try:
+        import wb_webgateway
+
+        wb_webgateway.install(wb_webgateway.build_registry(
+            pool=POOL, accounts_dir=ACCOUNTS_DIR, log=log))
+    except Exception as exc:
+        try:
+            log("web gateway init failed: %s" % exc, level="WARN", tag="webgateway")
+        except Exception:
+            pass
 
 
 def _pool_representative(realm=None, scope=None):
@@ -7248,27 +7541,36 @@ def realm_state_file():
 
 
 def _realm_selectable(realm):
-    """这个出口现在能不能被选中。
-
-    intl/cn 永远可用；codearts 只有配置完整时才可用，避免持久化了一个已经
-    被删掉/关闭的出口，进程起来后所有未绑定 Key 都打到 503。
-    """
-    if realm in ("intl", "cn"):
-        return True
-    if realm == "codearts":
-        try:
+    """An enabled text channel can serve models when its provider is ready."""
+    channel = wb_channels.BY_REALM.get(realm) if isinstance(realm, str) else None
+    if channel is None:
+        return False
+    if channel.adapter == "workbuddy":
+        return wb_settings.channel_states(ACCOUNTS_DIR)[realm]
+    try:
+        if channel.adapter == "minimax":
+            return wb_minimax.configured(wb_settings.minimax_config(ACCOUNTS_DIR))
+        if channel.adapter == "codearts":
             return wb_settings.codearts_configured(ACCOUNTS_DIR)
-        except Exception:
-            return False
+        if channel.adapter == "api_key":
+            return wb_api_channels.configured(wb_settings.api_text_config(ACCOUNTS_DIR, realm))
+    except Exception:
+        return False
     return False
 
 
 def realm_options():
-    """看板/`/realm` 的出口选项。CodeArts 未配置时不出现在列表里。"""
-    options = ["intl", "cn"]
-    if _realm_selectable("codearts"):
-        options.append("codearts")
-    return options
+    """List enabled text exits in panel display order."""
+    return [realm for realm in wb_settings.TEXT_CHANNELS
+            if _realm_selectable(realm)]
+
+
+def reconcile_active_realm(options=None):
+    options = realm_options() if options is None else options
+    if options and CURRENT_REALM not in options:
+        save_persisted_realm(options[0])
+        return True
+    return False
 
 
 def reconcile_codearts_realm():
@@ -7276,11 +7578,7 @@ def reconcile_codearts_realm():
 
     返回 True 表示真的发生了收敛；调用方（设置保存）据此给看板带一条 warning。
     """
-    if CURRENT_REALM == "codearts" and not _realm_selectable("codearts"):
-        save_persisted_realm("intl")
-        log("codearts realm disabled; default exit reset to intl")
-        return True
-    return False
+    return CURRENT_REALM == "codearts" and reconcile_active_realm()
 
 
 def load_persisted_realm():
@@ -7291,21 +7589,16 @@ def load_persisted_realm():
             with open(path, "r", encoding="utf-8") as fh:
                 d = json.load(fh)
                 r = d.get("realm")
-                if r in ("intl", "cn", "codearts"):
-                    if r == "codearts" and not _realm_selectable(r):
-                        log("persisted realm 'codearts' is not configured; "
-                            "falling back to intl")
-                        return CURRENT_REALM
+                if _realm_selectable(r):
                     CURRENT_REALM = r
                     return CURRENT_REALM
         except Exception as e:
             log("could not load active realm: %s" % e)
+    reconcile_active_realm()
     return CURRENT_REALM
 def save_persisted_realm(realm):
     global CURRENT_REALM
-    if realm in ("intl", "cn", "codearts"):
-        if realm == "codearts" and not _realm_selectable(realm):
-            return CURRENT_REALM
+    if _realm_selectable(realm):
         CURRENT_REALM = realm
         try:
             os.makedirs(ACCOUNTS_DIR, exist_ok=True)
@@ -7354,7 +7647,7 @@ def _finite_number(value):
     return value == value and value not in (float("inf"), float("-inf"))
 
 
-def credit_balance_summary(realm=None):
+def credit_balance_summary(realm=None, allowed_accounts=None):
     """Aggregate cached credit snapshots without account-identifying fields.
 
     This intentionally never calls fetch_credits(): a balance widget may poll
@@ -7362,17 +7655,31 @@ def credit_balance_summary(realm=None):
     needless upstream traffic. Unknown snapshots stay unknown instead of being
     reported as a zero balance.
     """
-    accounts = [
-        account for account in (POOL.accounts if POOL else [])
-        if account.enabled and (
-            not realm or realm == "all" or account.realm == realm
-        )
-    ]
+    if realm == "codearts":
+        accounts = []
+        if wb_codearts.configured(ACCOUNTS_DIR):
+            pool = wb_codearts.pool_for(ACCOUNTS_DIR, trigger_auto=False)
+            accounts = [account for account in pool.accounts if not account.disabled]
+    else:
+        accounts = [
+            account for account in (POOL.accounts if POOL else [])
+            if account.enabled and (
+                not realm or realm == "all" or account.realm == realm
+            )
+        ]
+    if allowed_accounts is not None:
+        accounts = [account for account in accounts if account.uid in allowed_accounts]
     total = 0.0
     known = 0
     updated = []
     for account in accounts:
-        credits = account.credits if isinstance(account.credits, dict) else {}
+        if realm == "codearts":
+            info = account.info or {}
+            credits = ((info.get("credits") or {}).get("total") or {})
+            updated_at = info.get("fetched_at")
+        else:
+            credits = account.credits if isinstance(account.credits, dict) else {}
+            updated_at = credits.get("updated_at")
         try:
             remain = float(credits.get("remain"))
         except (TypeError, ValueError):
@@ -7382,7 +7689,7 @@ def credit_balance_summary(realm=None):
         total += remain
         known += 1
         try:
-            stamp = float(credits.get("updated_at"))
+            stamp = float(updated_at)
         except (TypeError, ValueError):
             continue
         if _finite_number(stamp):
@@ -7518,6 +7825,8 @@ def credit_grants(now=None):
                 "expire_at": _parse_stamp_epoch(expire_iso),
                 "expire_iso": str(expire_iso),
                 "no_expiry": bool(pkg.get("no_expiry")),
+                "cycle_reset": bool(pkg.get("cycle_reset")),
+                "cycle_reset_days_left": pkg.get("cycle_reset_days_left"),
                 "days_left": pkg.get("days_left"),
                 "status": _grant_status(pkg, now),
                 "action": _grant_action(actions, account.uid, create_at),
@@ -8360,6 +8669,8 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     vals = _analytics_row_values(row)
     acct_uid = row.get("account") or "(unattributed)"
     m_id = row.get("model") or "(unknown)"
+    if row.get("route_id") in wb_channels.API_CATALOG_ROUTES:
+        m_id = row.get("requested_model") or m_id
     # A row written before this feature existed has no `key` field at all; a
     # row from a deployment that never configured a key has one, and it is
     # empty.
@@ -8500,6 +8811,16 @@ def _analytics_state_cold(realm, pricing_on=None):
     return _analytics_state[realm]["offset"] <= 0
 
 
+def _fold_analytics_state(row, state, realm, pricing_on, pricing):
+    at = row.get("at") or 0
+    state["max_at"] = max(state["max_at"], at)
+    day = _usage_day_bucket(state, row, realm, _day_analytics_bucket)
+    hour = _analytics_hour_bucket(day, at)
+    also = [(bucket, _ANALYTICS_WINDOW) for bucket in (day, hour) if bucket is not None]
+    _fold_usage_analytics(row, realm, state["maps"], _ANALYTICS_ALL, pricing_on,
+                          also=also, pricing=pricing, priced=state["pricing"])
+
+
 def _analytics_state_ready(realm, pricing_on=None):
     """把 `realm` 的 all-time 折叠推进到文件尾；返回 (state, offset, error)。
 
@@ -8522,25 +8843,8 @@ def _analytics_state_ready(realm, pricing_on=None):
     state = _analytics_state[realm]
     priced = state["pricing"]
 
-    def fold(row):
-        # 一行折三处：all-time 半 + 它所属那天的窗口半 + 那天里它所属那小时
-        # 的窗口半（过滤与算价只做一次）。
-        at = row.get("at") or 0
-        if at > state["max_at"]:
-            state["max_at"] = at
-        day = _usage_day_bucket(state, row, realm, _day_analytics_bucket)
-        hour = _analytics_hour_bucket(day, at)
-        if day is None:
-            also = None
-        elif hour is None:
-            also = ((day, _ANALYTICS_WINDOW),)
-        else:
-            also = ((day, _ANALYTICS_WINDOW), (hour, _ANALYTICS_WINDOW))
-        _fold_usage_analytics(
-            row, realm, state["maps"], _ANALYTICS_ALL, pricing_on, also=also,
-            pricing=pricing, priced=priced)
-
-    offset, error = _scan_usage_from(state["offset"], fold)
+    offset, error = _scan_usage_from(state["offset"], lambda row:
+        _fold_analytics_state(row, state, realm, pricing_on, pricing))
     if error is None:
         state["offset"] = offset
         state["tail"] = _log_tail_signature(offset)
@@ -8713,8 +9017,27 @@ def _analytics_window(realm, since, until, stop_at, pricing_on):
         if maps is not None:
             return maps
         # 小时层没盖住：冷路径现折一份按小时分组的窗口半，口径与小时层一致。
-        return _scan_usage_analytics_window_hours(realm, since, until, stop_at,
-                                                  pricing_on)
+        if (not getattr(_usage_scan_local, "board_window", False)
+                or until is None or _window_hour_aligned(until)):
+            return _scan_usage_analytics_window_hours(realm, since, until, stop_at,
+                                                      pricing_on)
+    if not getattr(_usage_scan_local, "board_window", False):
+        return _scan_usage_analytics_window(realm, since, until, stop_at=stop_at,
+                                            pricing_on=pricing_on)
+    with _analytics_state_lock:
+        state = _analytics_state.get(realm)
+        parts = (_usage_day_window_parts(state, since, until)
+                 if state is not None and state["offset"] == stop_at else None)
+        if parts is not None:
+            whole, edges = parts
+            maps = _new_analytics_maps()
+            for day in whole:
+                _add_analytics_window_maps(maps, day)
+    if parts is not None:
+        for lo, hi in edges:
+            _add_analytics_window_maps(maps, _scan_usage_analytics_window(
+                realm, lo, hi, stop_at=stop_at, pricing_on=pricing_on))
+        return maps
     return _scan_usage_analytics_window(realm, since, until, stop_at=stop_at,
                                         pricing_on=pricing_on)
 
@@ -8746,7 +9069,8 @@ def _scan_usage_analytics_window(realm, since, until, stop_at=None, pricing_on=N
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     return maps
@@ -9278,8 +9602,10 @@ def _prune_day_buckets(state, days, newest_key):
     留满保留天数。被摘掉的天由查询侧按「这一天还有没有 hours」自己表达
     （见 _analytics_window_from_hours），所以这里不用另存一个 floor。
     """
-    horizon = _local_day_key(_day_key_start(newest_key)
-                             - _usage_day_keep_days() * 86400)
+    newest_at = _day_key_start(newest_key)
+    keep_days = _usage_day_keep_days()
+    horizon = _local_day_key(newest_at - max(
+        keep_days, state.get("history_days", 0)) * 86400)
     for old in [k for k in days if k < horizon]:
         del days[old]
     floor = state.get("days_floor")
@@ -9296,6 +9622,11 @@ def _prune_day_buckets(state, days, newest_key):
     if state.get("hours_keep"):
         hour_horizon = _local_day_key(_day_key_start(newest_key)
                                       - _usage_hour_keep_hours() * 3600)
+        for key, bucket in days.items():
+            if key < hour_horizon:
+                bucket.pop("hours", None)
+    if state.get("history_days"):
+        hour_horizon = _local_day_key(newest_at - keep_days * 86400)
         for key, bucket in days.items():
             if key < hour_horizon:
                 bucket.pop("hours", None)
@@ -9449,37 +9780,37 @@ def _add_analytics_models(dst, src):
             tgt[field] += stat.get(field) or 0
 
 
-def _add_analytics_window_maps(dst, src):
+def _add_analytics_window_maps(dst, src, half=_ANALYTICS_WINDOW):
     """把一份窗口形状的 analytics maps 并入另一份（日桶求和用）。
 
     日桶本身就是 _ANALYTICS_WINDOW 那一半的形状（window / window_models），
     所以这里只动这两个键；realms / last_at 照并，虽然 _merge_analytics_halves
     最终取的是 all-time 侧的值。
     """
+    stat, models = half
     _add_analytics_stat(dst["summary"], src["summary"])
     for uid, entry in src["accts"].items():
         tgt = dst["accts"].get(uid)
         if tgt is None:
             tgt = dst["accts"][uid] = {
                 "uid": uid, "nickname": uid, "realm": entry["realm"],
-                "domain": "", "window": _new_analytics_stat(),
-                "window_models": {}}
-        _add_analytics_stat(tgt["window"], entry["window"])
-        _add_analytics_models(tgt["window_models"], entry["window_models"])
+                "domain": "", stat: _new_analytics_stat(), models: {}}
+        _add_analytics_stat(tgt[stat], entry[stat])
+        _add_analytics_models(tgt[models], entry[models])
     for mid, entry in src["models"].items():
         tgt = dst["models"].get(mid)
         if tgt is None:
             tgt = dst["models"][mid] = {"model": mid,
-                                        "window": _new_analytics_stat()}
-        _add_analytics_stat(tgt["window"], entry["window"])
+                                        stat: _new_analytics_stat()}
+        _add_analytics_stat(tgt[stat], entry[stat])
     for kid, entry in src["keys"].items():
         tgt = dst["keys"].get(kid)
         if tgt is None:
             tgt = dst["keys"][kid] = {
-                "key": kid, "window": _new_analytics_stat(),
-                "window_models": {}, "realms": {}, "last_at": 0}
-        _add_analytics_stat(tgt["window"], entry["window"])
-        _add_analytics_models(tgt["window_models"], entry["window_models"])
+                "key": kid, stat: _new_analytics_stat(),
+                models: {}, "realms": {}, "last_at": 0}
+        _add_analytics_stat(tgt[stat], entry[stat])
+        _add_analytics_models(tgt[models], entry[models])
         for rr, count in entry["realms"].items():
             tgt["realms"][rr] = tgt["realms"].get(rr, 0) + count
         if entry["last_at"] > tgt["last_at"]:
@@ -9551,7 +9882,8 @@ def _scan_usage_snapshot_window_days(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9602,7 +9934,8 @@ def _scan_usage_snapshot_window_hours(r, since, until, pricing_on=None):
         skip=lambda line: _line_outside_window(line, since or None,
                                                until or None),
         skip_raw=lambda raw: _line_outside_window_bytes(raw, since or None,
-                                                        until or None))
+                                                        until or None),
+        bounds=(since or None, until or None))
     if error is not None:
         log(f"usage snapshot read failed: {error}")
     snap = _empty_stats()
@@ -9633,7 +9966,8 @@ def _scan_usage_analytics_window_days(realm, since, until, stop_at=None,
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9680,7 +10014,8 @@ def _scan_usage_analytics_window_hours(realm, since, until, stop_at=None,
     _, error = _scan_usage_from(
         0, fold, stop_at=stop_at,
         skip=lambda line: _line_outside_window(line, since, until),
-        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until))
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
     if error is not None:
         log("compute_usage_analytics failed: %s" % error)
     out = _new_analytics_maps()
@@ -9830,6 +10165,10 @@ def _fold_usage_series(row, r, state):
     # 分钟环放在小时桶的午夜兜底之前：兜底会 return（那一天的 hours 摘掉），
     # 而分钟环与日/小时格点无关，漏折一行就会让它的覆盖出现空洞。
     _fold_usage_series_minute(state, row, at)
+    if "hours" not in bucket:
+        if state.get("history_days") and (row.get("credit") or 0) > 0:
+            _series_credit_push(state["credits"], row, at)
+        return
     if at < bucket["at"]:
         # 本地午夜落在不存在的小时里（极少数时区的夏令时正好在午夜切换）：
         # 这一天的行放不进小时格点，把 hours 摘掉让切片对这一天整体退回扫描
@@ -9862,12 +10201,14 @@ def _usage_series_state_ready(r):
     _usage_cache_adopt_series）。
     """
     state = _series_state.get(r)
-    if state is None:
+    history = 374 if r is None and USAGE_BOARD is not None else 0
+    if state is None or state.get("history_days", 0) != history:
         state = _series_state[r] = {
             "days": {}, "days_floor": None, "max_at": 0, "credits": [],
             "minutes": {}, "minutes_from": None,
             "hits": [], "hits_overflow": False,
-            "offset": 0, "key": None, "realm": None, "tail": b""}
+            "offset": 0, "key": None, "realm": None, "tail": b"",
+            "history_days": history}
     realm = _realm_inputs()
     log_key = _usage_log_key()
     if state["key"] is None:
@@ -9998,6 +10339,10 @@ def _series_slice_minutes(state, realm, lo, hi, day_key):
             return None
     if not _days_cover(state, day_key):
         return None
+    if state.get("history_days") and cut and len(state["credits"]) >= _SERIES_CREDITS_KEEP:
+        stamps = [entry["at"] for entry in state["credits"]]
+        if min(stamps) >= lo and sum(lo <= at <= hi for at in stamps) < _SERIES_CREDITS_KEEP:
+            return None
     series = []
     for key in sorted(minutes):
         sub = minutes[key]
@@ -10317,6 +10662,431 @@ def _compute_usage_analytics_uncached(realm=None, since=None, until=None):
         # is a second view of the same spend, not a breakdown of it.
         "keys": keys_list,
     }
+
+
+USAGE_BOARD = None
+_BOARD_SCAN_BYTES = 1024 * 1024
+_ARCHIVE_ROLLUP_VERSION = 1
+_archive_rollup_lock = threading.Lock()
+
+
+def _archive_rollup_context(plain):
+    archive = [list(stamp) if stamp else None for stamp in wb_usage_io.archive_stamp(plain)]
+    realm = _realm_inputs()
+    if not any(archive) or realm is None or not _realm_fold_reproducible(realm[1]):
+        return None
+    return [_ARCHIVE_ROLLUP_VERSION, archive, _realm_inputs_key(realm),
+            [os.environ.get("TZ"), list(time.tzname), time.timezone, time.altzone],
+            [_usage_day_buckets_enabled(), _usage_day_keep_days(),
+             _usage_hour_keep_days(), _usage_hour_keep_hours()]]
+
+
+def _archive_rollup_states(pricing):
+    snap, analytics, series = [
+        {"days": {}, "days_floor": None, "hits": [], "hits_overflow": False}
+        for _ in range(3)]
+    snap.update(snap=_empty_stats(), hours_floor_at=None)
+    analytics.update(maps=_new_analytics_maps(), max_at=0, hours_keep=True)
+    series.update(max_at=0, credits=[], minutes={}, history_days=374)
+    for state in (snap, analytics):
+        state["pricing"] = _pricing_record_new() if pricing[0] else None
+    return snap, analytics, series
+
+
+def _archive_rollup_valid(value, context, pricing):
+    if not isinstance(value, dict) or value.get("context") != context:
+        return False
+    states = value.get("states")
+    if not isinstance(states, list) or len(states) != 3:
+        return False
+    if not all(isinstance(state, dict) and "days_floor" in state and _usage_cache_hits_ok(
+            state.get("hits"), state.get("hits_overflow")) for state in states):
+        return False
+    snap, analytics, series = states
+    return (
+        _usage_cache_snapshot_ok(snap.get("snap"))
+        and _usage_cache_analytics_ok(analytics.get("maps"))
+        and _usage_cache_days_ok(snap.get("days"), snap.get("days_floor"),
+                                 _usage_cache_snapshot_ok)
+        and _usage_cache_days_ok(analytics.get("days"), analytics.get("days_floor"),
+                                 _usage_cache_analytics_day_ok)
+        and _usage_cache_days_ok(series.get("days"), series.get("days_floor"),
+                                 _usage_cache_series_bucket_ok)
+        and "hours_floor_at" in snap
+        and (snap["hours_floor_at"] is None or _usage_cache_number(snap["hours_floor_at"]))
+        and _usage_cache_number(analytics.get("max_at"))
+        and _usage_cache_number(series.get("max_at"))
+        and isinstance(series.get("minutes"), list)
+        and _usage_cache_series_minutes_ok(series["minutes"])
+        and _usage_cache_credits_ok(series.get("credits"))
+        and all("pricing" in state and _pricing_used_unchanged(state["pricing"], pricing)
+                for state in (snap, analytics)))
+
+
+def _get_archive_rollup(segment, stop, progress=None):
+    start, size, _, _, plain = segment
+    with _archive_rollup_lock:
+        if stop.is_set():
+            return None
+        context = _archive_rollup_context(plain)
+        pricing = _pricing_inputs()
+        if context is None or pricing is None:
+            return None
+        cached = wb_usage_io.read_rollup(plain)
+        if _archive_rollup_valid(cached, context, pricing):
+            return cached["states"]
+        snap, analytics, series = _archive_rollup_states(pricing)
+
+        def fold(row):
+            _fold_snapshot_state(row, snap, None, pricing[0], pricing)
+            _fold_analytics_state(row, analytics, None, pricing[0], pricing)
+            _fold_usage_series(row, None, series)
+
+        end, offset = start + size, start
+        while offset < end and not stop.is_set():
+            cap = wb_usage_io.scan_boundary(USAGE_LOG, offset, end, _BOARD_SCAN_BYTES)
+            advanced, error = _read_usage_rows(offset, fold, cap)
+            if error is not None or advanced <= offset:
+                return None
+            offset = advanced
+            if progress is not None:
+                progress(offset)
+            stop.wait(.005)
+        if offset != end or context != _archive_rollup_context(plain):
+            return None
+        for state in (snap, analytics):
+            _pricing_record_close(state["pricing"], pricing)
+        if not _pricing_unchanged(pricing, _pricing_inputs()):
+            return None
+        _prune_series_minutes(series)
+        series["minutes"] = _usage_cache_minutes_copy(series["minutes"])
+        value = {"context": context, "states": [snap, analytics, series]}
+        try:
+            wb_usage_io.write_rollup(plain, value)
+        except (OSError, ValueError) as exc:
+            log("usage archive rollup write failed: %s" % exc, level="WARN", tag="usage")
+        return value["states"]
+
+
+def _merge_rollup_price(dst, src):
+    if src is None or dst is None:
+        return
+    dst["refs"].update(src["refs"])
+    stamps = [at for at in (dst["timeline_at"], src["timeline_at"]) if at is not None]
+    dst["timeline_at"] = max(stamps) if stamps else None
+    for key in ("timeline_models", "unresolved"):
+        dst[key] = sorted(set(dst[key]) | set(src[key]))
+    dst["backfilled"] |= src["backfilled"]
+    dst["builtin"] = src["builtin"] or dst["builtin"]
+
+
+def _add_series_totals(dst, src):
+    for field in _USAGE_CACHE_SERIES_NUMBERS:
+        if field != "at":
+            dst[field] += src[field]
+
+
+def _merge_rollup_days(dst, src, add):
+    floors = [v for v in (dst["days_floor"], src["days_floor"]) if v is not None]
+    floor = max(floors) if floors else None
+    dst["days_floor"] = floor
+    days = dst["days"]
+    for key, bucket in src["days"].items():
+        if floor is not None and key < floor:
+            continue
+        if key not in days:
+            days[key] = bucket
+            continue
+        current = days[key]
+        add(current, bucket)
+        left, right = current.get("hours"), bucket.get("hours")
+        if left is not None and right is not None:
+            for hour, sub in right.items():
+                if hour in left:
+                    add(left[hour], sub)
+                else:
+                    left[hour] = sub
+        elif "hours_floor_at" in dst:
+            current["hours"] = None
+        else:
+            current.pop("hours", None)
+    for key in list(days):
+        if floor is not None and key < floor:
+            del days[key]
+    if days:
+        _prune_day_buckets(dst, days, max(days))
+    hits = dst["hits"] + src["hits"]
+    dst["hits_overflow"] |= src["hits_overflow"] or len(hits) > _CLOSED_WINDOW_HITS_MAX
+    dst["hits"] = hits[:_CLOSED_WINDOW_HITS_MAX]
+
+
+def _merge_archive_rollup(name, dst, src, pricing):
+    if name == "snapshot":
+        _add_usage_snapshot(dst["snap"], src["snap"])
+        floors = [v for v in (dst["hours_floor_at"], src["hours_floor_at"]) if v is not None]
+        dst["hours_floor_at"] = max(floors) if floors else None
+        _merge_rollup_days(dst, src, _add_usage_snapshot)
+    elif name == "analytics":
+        _add_analytics_window_maps(dst["maps"], src["maps"], _ANALYTICS_ALL)
+        dst["max_at"] = max(dst["max_at"], src["max_at"])
+        _merge_rollup_days(dst, src, _add_analytics_window_maps)
+    else:
+        dst["max_at"] = max(dst["max_at"], src["max_at"])
+        _merge_rollup_days(dst, src, _add_series_totals)
+        dst["credits"] = sorted(
+            dst["credits"] + src["credits"], key=lambda row: -row["at"])[:_SERIES_CREDITS_KEEP]
+        for key, bucket in _usage_cache_minutes_state(src["minutes"]).items():
+            if key in dst["minutes"]:
+                _add_series_totals(dst["minutes"][key], bucket)
+            else:
+                dst["minutes"][key] = bucket
+        _prune_series_minutes(dst)
+        return
+    _merge_rollup_price(dst["pricing"], src["pricing"])
+    _pricing_record_close(dst["pricing"], pricing)
+
+
+def _apply_archive_rollup(readers, segment, chunks):
+    start, size = segment[:2]
+    end = start + size
+    pricing = _pricing_inputs()
+    realm = _realm_inputs()
+    if pricing is None or not all(
+            _pricing_used_unchanged(state["pricing"], pricing) for state in chunks[:2]):
+        return False
+    tail = _log_tail_signature(end)
+    if tail is None:
+        return False
+    advanced = False
+    for (name, lock, states, _), chunk in zip(readers, chunks):
+        with lock:
+            state = states.get(None)
+            if state is None or state["offset"] != start or state["realm"] != realm:
+                continue
+            if name != "series" and not _pricing_used_unchanged(state["pricing"], pricing):
+                continue
+            _merge_archive_rollup(name, state, chunk, pricing)
+            state.update(offset=end, tail=tail)
+            advanced = True
+    return advanced
+
+
+def _warm_usage_board(stop, progress):
+    """Advance the three dashboard folds together, sharing each parsed batch."""
+    target = wb_usage_io.log_key(USAGE_LOG)[0]
+    readers = (
+        ("snapshot", _usage_snap_state_lock, _usage_snap_state, _usage_snap_state_ready),
+        ("analytics", _analytics_state_lock, _analytics_state, _analytics_state_ready),
+        ("series", _series_state_lock, _series_state, _usage_series_state_ready),
+    )
+    pricing = wb_pricing.pricing_enabled()
+    segments = (wb_usage_io.sealed_segments(USAGE_LOG)
+                if USAGE_BOARD is not None and _usage_cache_enabled() else ())
+    starts = [segment[0] for segment in segments]
+    if segments:
+        # Adopt existing checkpoints before deciding which sealed segment is
+        # next. A zero ceiling lets all three readers validate without I/O
+        # past their current offsets.
+        _usage_scan_local.batch = 0, {}, {}
+        try:
+            for name, lock, _, advance in readers:
+                with lock:
+                    advance(None) if name == "series" else advance(None, pricing)
+        finally:
+            del _usage_scan_local.batch
+    previous = None
+    next_checkpoint = time.monotonic() + 30
+    while not stop.is_set():
+        offsets = []
+        for _, lock, states, _ in readers:
+            with lock:
+                offsets.append(states.get(None, {}).get("offset", 0))
+        start = min(offsets)
+        progress(min(start, target), target)
+        if offsets == previous:
+            # An unfinished line is left for the next append.
+            return
+        previous = offsets
+        index = bisect.bisect_left(starts, start)
+        if index < len(starts):
+            if starts[index] == start and start + segments[index][1] <= target:
+                rollup = _get_archive_rollup(
+                    segments[index], stop, lambda current: progress(current, target))
+                if rollup is not None and _apply_archive_rollup(readers, segments[index], rollup):
+                    continue
+        cap = wb_usage_io.scan_boundary(USAGE_LOG, min(start, target), target,
+                                        _BOARD_SCAN_BYTES)
+        if index < len(starts) and starts[index] > start:
+            cap = min(cap, starts[index])
+        completed = []
+        _usage_scan_local.batch = cap, {}, {}
+        try:
+            for name, lock, states, advance in readers:
+                with lock:
+                    if name == "series":
+                        _, offset, error = advance(None)
+                    else:
+                        _, offset, error = advance(None, pricing)
+                    if error is not None:
+                        states.pop(None, None)
+                        raise error
+                completed.append(offset)
+        finally:
+            del _usage_scan_local.batch
+        done = min(completed) >= target
+        if done or time.monotonic() >= next_checkpoint or previous == completed:
+            for reader, offset in zip(readers, completed):
+                _usage_cache_maybe_save(reader[0], offset)
+            next_checkpoint = time.monotonic() + 30
+        if done:
+            progress(target, target)
+            return
+        stop.wait(0.01)
+
+
+def _maintain_usage_archive(stop):
+    limit = wb_usage_io.rotation_bytes()
+    wb_usage_io.rotate(USAGE_LOG, limit)
+    wb_usage_io.maintain_archive(USAGE_LOG, limit, stop)
+    if _usage_cache_enabled() and not stop.is_set():
+        for segment in reversed(wb_usage_io.sealed_segments(USAGE_LOG)):
+            plain = segment[4]
+            if not os.path.isfile(plain + ".rollup.gz"):
+                _get_archive_rollup(segment, stop)
+                break
+
+
+def _board_series(lo, hi, step):
+    """Reuse full days, with exact row scans for the two edges."""
+    parts = None
+    if step in (3600, 86400):
+        with _series_state_lock:
+            state = _series_state.get(None)
+            if state:
+                parts = _usage_day_window_parts(state, lo, hi)
+            if parts:
+                days, edges = parts
+                origin = _local_midnight(lo) if step == 86400 else _local_hour_start(lo)
+                if any((day["at"] - origin) % step for day in days):
+                    parts = None
+                elif step == 86400:
+                    entries = [_series_output_bucket(day) for day in days]
+                elif all("hours" in day for day in days):
+                    entries = [_series_output_bucket(hour) for day in days
+                               for hour in day["hours"].values()]
+                else:
+                    parts = None
+    if parts is None:
+        out = _usage_timeseries_uncached(None, lo, hi, step)
+        out.pop("credits", None)
+        return out
+    for start, end in edges:
+        edge = _usage_timeseries_scan(None, start, end, step)
+        entries.extend(edge["series"])
+    if (len({item["at"] for item in entries}) != len(entries)
+            or any((item["at"] - origin) % step for item in entries)):
+        out = _usage_timeseries_scan(None, lo, hi, step)
+        out.pop("credits", None)
+        return out
+    return {"series": sorted(entries, key=lambda item: item["at"]),
+            "since": lo, "until": hi, "bucket_seconds": step}
+
+
+def _board_heat(now):
+    lo, hi = _local_midnight(now, 372), _local_midnight(now, -1)
+    with _series_state_lock:
+        state = _series_state.get(None)
+        if state and _days_cover(state, _local_day_key(lo)):
+            return {"series": [{"at": day["at"], "requests": day["requests"],
+                                "total_tokens": day["total_tokens"]}
+                               for day in state["days"].values() if lo <= day["at"] < hi]}
+    return _board_series(lo, math.nextafter(hi, -math.inf), 86400)
+
+
+def _board_previous(period, start, now, step):
+    if period in ("today", "week", "month", "d3", "d30"):
+        if period == "month":
+            prev_start = _local_midnight(start - 1)
+            prev_start = _local_midnight(prev_start, time.localtime(prev_start).tm_mday - 1)
+        elif period in ("today", "week"):
+            prev_start = _local_midnight(start, 7 if period == "week" else 1)
+        else:
+            prev_start = start - (now - start)
+        prev_end = min(start, prev_start + (now - start))
+        rows = _board_series(prev_start, prev_end, step)["series"]
+        fields = {"tok": "total_tokens", "req": "requests", "cred": "credit",
+                  "prompt": "prompt_tokens", "cached": "cached_tokens"}
+        result = {name: sum(row.get(field, 0) for row in rows)
+                  for name, field in fields.items()}
+        if result["tok"] or result["req"]:
+            return result
+    return None
+
+
+def _build_usage_board(key, matrix, stop, progress):
+    period, since, until = key
+    _warm_usage_board(stop, progress)
+    if stop.is_set():
+        return None, None
+    now = time.time()
+    if period in ("d3", "d30"):
+        lo, hi = now - (3 if period == "d3" else 30) * 86400, now
+    else:
+        lo, hi = range_window(period, since, until)
+    shi = now if hi is None else hi
+    slo = lo if lo is not None else _local_midnight(now, 365) if period == "all" else shi - 86400
+    span = shi - slo
+    step = 60 if span <= 6 * 3600 else 3600 if span <= 14 * 86400 else 86400
+    _usage_scan_local.board_window = True
+    try:
+        analytics = _compute_usage_analytics_uncached(since=lo, until=hi)
+    finally:
+        del _usage_scan_local.board_window
+    core = {
+        "analytics": analytics,
+        "series": _board_series(slo, shi, step),
+    }
+    if not matrix:
+        return core, None
+    return core, {"perf": perf_stats(realm="all"), "heat": _board_heat(now),
+                  "previous": _board_previous(period, slo, now, step)}
+
+
+def _preview_usage_today(key, stop):
+    if key[0] != "today":
+        return None
+    now = time.time()
+    lo = _local_midnight(now)
+    summary = _new_analytics_stat()
+    pricing_on = wb_pricing.pricing_enabled()
+    pricing = _pricing_inputs(pricing_on)
+
+    def fold(row):
+        if stop.is_set():
+            raise InterruptedError("usage preview stopped")
+        at = row.get("at") or 0
+        outcome = row_outcome(row)
+        if lo <= at <= now and outcome != "client_aborted":
+            cost = _row_cost(row, pricing, pricing_on)
+            _feed_analytics(summary, _analytics_row_values(row), outcome != "completed",
+                            cost["cny"] if cost["known"] else 0)
+
+    _, error = _scan_usage_from(
+        0, fold, bounds=(lo, now),
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, lo, now))
+    if error is not None:
+        raise error
+    return {"summary": {"window": _finalize_analytics_stat(summary)},
+            "usd_cny": wb_pricing.usd_cny(), "updated_at": now}
+
+
+def _start_usage_board():
+    board = UsageBoard(lambda: wb_usage_io.log_key(USAGE_LOG), _maintain_usage_archive,
+                       _build_usage_board, lambda exc: log(
+                           "usage dashboard: %s" % exc, level="WARN", tag="usage"),
+                       preview=_preview_usage_today)
+    board.start()
+    return board
 
 
 # ---------------------------------------------------------------------------
@@ -11544,7 +12314,7 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
 def _usage_cache_adopt_series(r, state, log_key, realm_inputs):
     """时间序列状态的采用；这一份只有 realm 指纹（折叠不算价）。"""
     entry = _usage_cache_take("series", r)
-    if entry is None:
+    if entry is None or entry.get("history_days", 0) != state.get("history_days", 0):
         return False
     position = _usage_cache_position_ok(entry, log_key)
     if position is None:
@@ -11787,6 +12557,7 @@ def _usage_cache_series_entry(realm, state):
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             "realm_inputs": realm_key,
             "days": _usage_cache_days_copy(state.get("days"), _copy_series_day),
+            "history_days": state.get("history_days", 0),
             "days_floor": state.get("days_floor"),
             "max_at": state.get("max_at") or 0,
             "credits": [dict(item) for item in (state.get("credits") or [])],
@@ -12065,6 +12836,7 @@ def _panel_device_token_status(accounts_dir):
 
 def runtime_settings_view():
     """Current panel-visible settings (never returns passwords or secrets)."""
+    channel_accounts = wb_channel_accounts.public_accounts(ACCOUNTS_DIR)
     key = API_KEY or ""
     if len(key) > 8:
         masked = key[:4] + "*" * 6 + key[-4:]
@@ -12120,6 +12892,7 @@ def runtime_settings_view():
         "credits_refresh_hours": wb_settings.credits_refresh_hours(ACCOUNTS_DIR),
         "section_max_height": wb_settings.section_max_height(ACCOUNTS_DIR),
         "schedule": dict(wb_settings.schedule_hours(ACCOUNTS_DIR),
+                         buddy_checkin=wb_settings.buddy_checkin_schedule(ACCOUNTS_DIR),
                          daily_chat=wb_settings.daily_chat_times(ACCOUNTS_DIR),
                          daily_chat_effective=wb_settings.daily_chat_effective_times(
                              ACCOUNTS_DIR),
@@ -12131,6 +12904,8 @@ def runtime_settings_view():
         "auto_switch_product": wb_settings.auto_switch_product(ACCOUNTS_DIR),
         "auto_switch_products": wb_settings.auto_switch_products(ACCOUNTS_DIR),
         "enable_anthropic_messages": wb_settings.enable_anthropic_messages(ACCOUNTS_DIR),
+        "tts_enabled": wb_settings.audio_enabled(ACCOUNTS_DIR, "tts"),
+        "asr_enabled": wb_settings.audio_enabled(ACCOUNTS_DIR, "asr"),
         "model_aliases": wb_settings.model_aliases(ACCOUNTS_DIR),
         "model_aliases_enabled": wb_settings.model_aliases_enabled(ACCOUNTS_DIR),
         "filter_models_by_key": wb_settings.filter_models_by_key(ACCOUNTS_DIR),
@@ -12139,6 +12914,11 @@ def runtime_settings_view():
         "identity": wb_settings.identity_config(ACCOUNTS_DIR),
         "identity_version_defaults": wb_identity.default_versions(),
         "codearts": wb_codearts.masked_config(ACCOUNTS_DIR),
+        "minimax": wb_minimax.public_config(wb_settings.minimax_config(ACCOUNTS_DIR)),
+        "minimax_accounts": channel_accounts[wb_minimax.ROUTE],
+        "api_channel_accounts": {realm: channel_accounts[realm] for realm in wb_channels.API_KEY_REALMS},
+        "channels": wb_settings.channel_states(ACCOUNTS_DIR),
+        "channel_catalog": wb_channels.panel_catalog(),
         "daily_activity": wb_settings.daily_activity_enabled(ACCOUNTS_DIR),
         "daily_chat_web": wb_settings.daily_chat_web(ACCOUNTS_DIR),
         "daily_chat_web_timeout":
@@ -12173,6 +12953,7 @@ def runtime_settings_view():
         "daily_chat_web_fallback_activity":
             wb_settings.daily_chat_web_fallback_activity(ACCOUNTS_DIR),
         "local_web_tools": wb_settings.local_web_tools(ACCOUNTS_DIR),
+        "web_gateway": wb_settings.web_gateway(ACCOUNTS_DIR),
         "remaining_priority_enabled":
             wb_settings.remaining_priority_enabled(ACCOUNTS_DIR),
         "egress_backoff_enabled":
@@ -12239,7 +13020,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-        "version": "2.1.3",
+        "version": "2.4.5",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -12614,6 +13395,32 @@ def _redact_account_names(obj):
     if isinstance(obj, str):
         return _mask_text(obj)
     return obj
+
+# 面板实时流的帧与 /usage/recent 是同一批数据，走同一套手机号掩码。
+wb_panel_events.configure(redact=_redact_account_names)
+
+
+def _panel_trace(handler, path):
+    """Open the live-view trace for the request ``handler`` is serving.
+
+    A module function on purpose, not a Handler method: suites drive do_POST
+    and the route methods with stand-in objects, and a method called on the
+    handler raises at the call site, before its own try block can help. With
+    everything inside the one try, a hook that is missing a method or an
+    attribute is simply no hook.
+    """
+    try:
+        # Gemini 原生入口经回环调用自身的 chat 接口：内部那一次并入外层同一条
+        # 记录，免得一次调用在面板上显示成两次。只信回环对端带来的 id。
+        adopt = None
+        peer = getattr(handler, "client_address", None) or ("",)
+        if peer[0] in ("127.0.0.1", "::1"):
+            adopt = handler.headers.get("X-WB-Trace") or None
+        wb_panel_events.begin(
+            path, key=handler._key_id(), adopt=adopt,
+            content_length=handler.headers.get("Content-Length"))
+    except Exception:
+        pass
 
 # 日志级别与模块的自动归类。调用点显式传了 level/tag 就用传的，没传才按内容猜。
 #
@@ -14146,6 +14953,12 @@ SANITIZE_LOOSE_BILLING = os.environ.get(
 #: 一条计费头至少带两个 `cc_*=` / `cch=` 键值；正常 system 首行不会有。
 BILLING_KV_TOKENS_RE = re.compile(
     r"(?:^|[;\s])(?:cc_[a-z0-9_]+|cch)=[^\s;]*", re.IGNORECASE)
+#: 宽松模式下首行超过 400 字符且以计费头前缀开头（如上游代理将计费头与子代理提示词
+#: 拼到同一行）时，只剥离前缀和紧随的 `cc_*`/`cch` 键值对，保留同一行的正文。
+SANITIZE_BILLING_PREFIX_RE = re.compile(
+    r"(?i)^[ \t]*x-anthropic-billing-(?:header|hdr)[ \t]*:[ \t]*"
+    r"(?:(?:cc_[a-z0-9_]+|cch)=[^\s;]*(?:[ \t]*;[ \t]*|[ \t]+|$))*"
+)
 
 
 def _looks_like_billing_line(line):
@@ -14203,8 +15016,15 @@ def sanitize_billing_metadata_prefix(text):
         # 严格路径认不出（客户端改了字段名、多塞了未知键）：只要首行看起来就是
         # 计费头，仍然整段丢掉。这类行每请求都不同，留在 system 首部等于每轮把
         # 整段前缀打掉；宁可误删一行元数据，也不要静默贡献 0% 命中。
-        if not SANITIZE_LOOSE_BILLING or not _looks_like_billing_line(first):
+        if not SANITIZE_LOOSE_BILLING:
             return text
+        if not _looks_like_billing_line(first):
+            if match is None:
+                return text
+            rest = SANITIZE_BILLING_PREFIX_RE.sub("", first, count=1).lstrip(" \t")
+            if rest:
+                eol = lines[0][len(first):]
+                return (rest + eol + "".join(lines[1:])).strip()
         end = 1
         while end < len(lines):
             candidate = lines[end].rstrip("\r\n")
@@ -14442,6 +15262,31 @@ def _merge_reasoning_content(dst, src):
         dst["reasoning_content"] = rc
 
 
+def _merge_assistant_content(prev_content, next_content):
+    """Combine two assistant contents; None means "nothing to carry over".
+
+    The upstream accepts either a string or a parts list, so folding a
+    text-carrying assistant into a tool_calls assistant has to rebuild the same
+    shape: empty values disappear, and a str + list mix becomes a parts list.
+    """
+    def _empty(value):
+        return value is None or value == "" or value == []
+
+    if _empty(next_content):
+        return None
+    if _empty(prev_content):
+        return next_content
+    if isinstance(prev_content, str) and isinstance(next_content, str):
+        return prev_content + "\n" + next_content
+    if isinstance(prev_content, list) and isinstance(next_content, list):
+        return list(prev_content) + list(next_content)
+    if isinstance(prev_content, str):
+        return [{"type": "text", "text": prev_content}] + list(next_content)
+    if isinstance(next_content, str):
+        return list(prev_content) + [{"type": "text", "text": next_content}]
+    return None
+
+
 def merge_adjacent_tool_calls(messages):
     """Merge back-to-back assistant tool_calls messages into one.
 
@@ -14472,14 +15317,24 @@ def merge_adjacent_tool_calls(messages):
             continue
         if m.get("role") == "assistant" and out:
             prev = out[-1] if isinstance(out[-1], dict) else None
-            if prev is not None and prev.get("role") == "assistant":
+            if (prev is not None and prev.get("role") == "assistant"
+                    and not prev.get("_wb_replay_boundary")
+                    and not m.get("_wb_replay_boundary")):
                 tcs = m.get("tool_calls")
                 prev_calls = prev.get("tool_calls")
-                # Form 1: this message declares tool calls and has no content.
+                # Form 1: this message declares tool calls. Content is allowed:
+                # a Codex replay can split one parallel batch into a reasoning
+                # part and a commentary part, and the unmerged shape makes the
+                # first batch's results follow the second declaration, which the
+                # upstream rejects with 400 / code 11148. The text is carried
+                # into the merged message instead of being dropped.
                 if (isinstance(tcs, list) and tcs
-                        and _empty_content(m.get("content"))
                         and isinstance(prev_calls, list) and prev_calls):
+                    merged_content = _merge_assistant_content(
+                        prev.get("content"), m.get("content"))
                     prev["tool_calls"] = prev_calls + tcs
+                    if merged_content is not None:
+                        prev["content"] = merged_content
                     _merge_reasoning_content(prev, m)
                     changed = True
                     continue
@@ -14496,6 +15351,76 @@ def merge_adjacent_tool_calls(messages):
         out.append(m)
     if not changed:
         return messages, False
+    return out, True
+
+
+def strip_replay_boundaries(messages):
+    return [{k: v for k, v in message.items() if k != "_wb_replay_boundary"}
+            if isinstance(message, dict) and "_wb_replay_boundary" in message else message
+            for message in messages]
+
+
+def reorder_early_tool_results(messages):
+    """Move tool results that precede their call behind the assistant batch.
+
+    Clients that replay a Responses history can hand the gateway a
+    ``role:"tool"`` result before the assistant message that declared the
+    matching ``tool_call``. The upstream pairs each call with the results that
+    follow it, so the history reads as "call without result, result without
+    call" and the whole request is rejected with 400 / code 11148 even though
+    every id is present.
+
+    Call ids are unique inside one request, so moving the result behind its
+    declaration is lossless: no text changes, only order. Orphan results and
+    calls are left for cleanup_orphan_tool_calls().
+    """
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages, False
+    call_pos = {}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if isinstance(call, dict):
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id:
+                    call_pos.setdefault(call_id, idx)
+    early = []
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        call_id = msg.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        declared = call_pos.get(call_id)
+        if declared is not None and declared > idx:
+            early.append((idx, msg))
+    if not early:
+        return messages, False
+    moving = set(idx for idx, _ in early)
+    out = [msg for idx, msg in enumerate(messages) if idx not in moving]
+    for _, msg in early:
+        call_id = msg.get("tool_call_id")
+        for at, cand in enumerate(out):
+            if not isinstance(cand, dict) or cand.get("role") != "assistant":
+                continue
+            calls = cand.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            if not any(isinstance(c, dict) and c.get("id") == call_id for c in calls):
+                continue
+            end = at + 1
+            while (end < len(out) and isinstance(out[end], dict)
+                   and out[end].get("role") == "tool"):
+                end += 1
+            out.insert(end, msg)
+            break
+        else:
+            # The declaration vanished while rebuilding; leave history untouched.
+            return messages, False
     return out, True
 
 
@@ -14879,6 +15804,26 @@ _SCHEMA_NUMERIC_KEYS = (
 )
 _SCHEMA_BOOLEAN_KEYS = ("uniqueItems", "deprecated", "readOnly", "writeOnly")
 _SCHEMA_STRING_KEYS = ("description", "title", "format", "pattern")
+_SCHEMA_PATTERN_ESCAPE = re.compile(
+    r"\\\\|\\Q.*?(?:\\E|\Z)"
+    r"|\\u(?:(?P<high>[dD][89a-bA-B][0-9a-fA-F]{2})\\u(?P<low>[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?P<hex>[0-9a-fA-F]{4}))|(?P<surrogate>[\uD800-\uDFFF])", re.DOTALL)
+
+
+def _normalize_schema_pattern(pattern):
+    """Translate Unicode escapes while keeping escaped slashes and quoted text."""
+    def replace(match):
+        if match["high"]:
+            high, low = int(match["high"], 16), int(match["low"], 16)
+            codepoint = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+            return r"\x{%X}" % codepoint
+        if match["hex"]:
+            return r"\x{%s}" % match["hex"]
+        if match["surrogate"]:
+            return r"\x{%04X}" % ord(match["surrogate"])
+        return match[0]
+
+    return _SCHEMA_PATTERN_ESCAPE.sub(replace, pattern)
 
 
 def _coerce_schema_number(value):
@@ -14938,6 +15883,8 @@ def _harden_schema_keywords(s):
             s.pop(key, None)
         elif not isinstance(value, str):
             s[key] = str(value)
+        elif key == "pattern":
+            s[key] = _normalize_schema_pattern(value)
     # additionalProperties is a bool or a nested schema, never a string
     if "additionalProperties" in s:
         extra = s["additionalProperties"]
@@ -15707,7 +16654,8 @@ def chat_stream_error_frame(message, code="upstream_stream_error"):
     the end of the answer (issue #549); send an error object instead and
     close the connection.
     """
-    payload = {"error": {"message": str(message), "type": "upstream_error",
+    error_type = "invalid_request_error" if _sse_error_status(code) == 400 else "upstream_error"
+    payload = {"error": {"message": str(message), "type": error_type,
                          "param": None, "code": code}}
     return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
 
@@ -16162,12 +17110,13 @@ def build_upstream_body(payload):
     # reject every later turn of that conversation. Order matters: merge the
     # split declarations first, so repack sees one complete batch.
     repaired, _merged = merge_adjacent_tool_calls(body["messages"])
+    repaired, _early = reorder_early_tool_results(repaired)
     repaired, _repacked = repack_tool_result_blocks(repaired)
     repaired, _cleaned = cleanup_orphan_tool_calls(repaired)
     # Last shape check: an empty text part is a hard 400 (11151) whichever side
     # produced it, and it has to run after the merges above because they can
     # move a string content into a different message.
-    body["messages"] = guard_empty_text_parts(repaired)
+    body["messages"] = strip_replay_boundaries(guard_empty_text_parts(repaired))
     body["messages"] = mirror_upstream_reasoning(body["messages"], model)
     translate_max_completion_tokens(body)
     # Upstream GPT-family models enforce a minimum max_output_tokens >= 16;
@@ -16877,11 +17826,10 @@ def is_transient(exc):
     return any(m in t for m in markers)
 
 
-# Upstream bodies that say the model/service is unavailable, not the
-# credential. 11134 = model provider temporarily unavailable, 11102 =
-# service info not found, 11150 = reasoning effort unsupported, 11158 =
-# model not available, 11129 = invalid function parameters.
-MODEL_SCOPED_ERROR_CODES = frozenset((11102, 11129, 11134, 11150, 11158))
+# Request rejections have the same meaning on an HTTP error or in an SSE frame.
+REQUEST_SCOPED_ERROR_CODES = frozenset(("11102", "11103", "11152"))
+# Other legacy model-level 5xx responses retain their upstream status.
+MODEL_SCOPED_ERROR_CODES = frozenset((11129, 11134, 11150, 11158))
 
 
 def upstream_error_code(detail):
@@ -16892,10 +17840,14 @@ def upstream_error_code(detail):
         return None
     if not isinstance(payload, dict):
         return None
-    try:
-        return int(payload.get("code"))
-    except (TypeError, ValueError):
-        return None
+    error = payload.get("error")
+    for envelope in (payload, error):
+        if not isinstance(envelope, dict):
+            continue
+        code = str(envelope.get("code") or "").strip()
+        if code.isascii() and code.isdecimal() and len(code) <= 10:
+            return int(code)
+    return None
 
 
 def http_error_detail(exc, limit=600):
@@ -17849,6 +18801,15 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                   allow_product_switch=True,
                   pin_account=None, defer_egress_success=False,
                   allowed_accounts=None):
+    adapter = wb_model_gateway.chat_adapter()
+    if adapter is not None:
+        stream, account, effort = adapter(payload, session_key=session_key,
+                                          allowed_accounts=allowed_accounts)
+        wb_panel_events.bind(account.uid)
+        return stream, account, effort
+    realm = target_realm or detect_model_realm(payload.get("model")) or CURRENT_REALM
+    if realm in ("intl", "cn") and not _realm_selectable(realm):
+        raise PinnedAccountError(503, "WorkBuddy channel is disabled: " + realm)
     # Refresh the daily guards before picking. The scan underneath is
     # incremental and TTL-cached, so this is a stat() plus a cached dict on
     # the hot path, and an account parked by any of the guards is skipped
@@ -17864,7 +18825,6 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     if POOL is not None:
         POOL.apply_remaining_weights(
             remaining_schedule_weights() if remaining_priority_enabled() else None)
-    realm = target_realm or detect_model_realm(payload.get("model")) or CURRENT_REALM
     requested_model = str(payload.get("model") or "")
     model = intl_model_alias(requested_model, realm)
     texts, _ = _ensure_pools()
@@ -18101,6 +19061,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         tried.add(account.uid)
         last_uid = account.uid
         slot_held = account
+        wb_panel_events.bind(account.uid)
         cfg = wb_accounts.get_realm_config(account.realm)
         chat_url = account.chat_base_url() + CHAT_PATH
         # The cache key is account scoped, so it is rebuilt per candidate rather
@@ -18391,6 +19352,12 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
             if exc.code >= 500:
                 detail = http_error_detail(exc)
                 code = upstream_error_code(detail)
+                if str(code) in REQUEST_SCOPED_ERROR_CODES:
+                    if slot_held is not None:
+                        account_slot_release(slot_held)
+                        slot_held = None
+                    exc.code = 400
+                    raise
                 if (code in MODEL_SCOPED_ERROR_CODES
                         and not model_scoped_errors_penalize_account()):
                     # A bad model name must not take the whole pool down. The
@@ -18627,7 +19594,7 @@ def realm_fallback_target(realm, model):
       * 国内版此刻确实有账号能服务这个模型 —— 否则重试只是一次白跑的上游往返，
         还会把「限流」换成一个「没有可用账号」。
     """
-    if realm != "intl":
+    if realm != "intl" or not _realm_selectable("cn"):
         return ""
     if exclusive_realm(model):
         return ""
@@ -18997,6 +19964,28 @@ def estimate_tokens(text):
 # 摊成「一块一次」，同时不会让首字节延迟变差（见 iter_sse_lines）。
 SSE_READ_BLOCK = 64 * 1024
 
+
+class StreamRequestError(RuntimeError):
+    """A rejected request reported in an otherwise successful SSE response."""
+
+
+def _sse_error_fields(chunk):
+    if not isinstance(chunk, dict):
+        return None
+    detail = chunk.get("error")
+    outer_code = chunk.get("code")
+    if not isinstance(detail, dict):
+        if str(outer_code) not in REQUEST_SCOPED_ERROR_CODES:
+            return None
+        detail = chunk
+    return (str(detail.get("message") or detail.get("msg")
+                or chunk.get("message") or chunk.get("msg") or "upstream stream error"),
+            detail.get("code") or outer_code or "upstream_stream_error")
+
+
+def _sse_error_status(code):
+    return 400 if str(code) in REQUEST_SCOPED_ERROR_CODES else 502
+
 def iter_sse_lines(source, block_size=SSE_READ_BLOCK, before_read=None):
     """按块读取流式响应并逐行产出，把逐行 read 的 syscall 开销摊掉。
 
@@ -19138,6 +20127,11 @@ def aggregate_stream(raw_iter, model, resp_id):
             continue
         if first_chunk_at is None:
             first_chunk_at = time.time()
+        failure = _sse_error_fields(chunk)
+        if failure:
+            message, code = failure
+            error = StreamRequestError if _sse_error_status(code) == 400 else RuntimeError
+            raise error("%s (code %s)" % (message, code))
         if chunk.get("id"):
             resp_id = chunk["id"]
         u = chunk.get("usage")
@@ -19340,7 +20334,7 @@ def _reasoning_group_target(items, start):
     known_types = {
         None, "message", "user", "function_call",
         "function_call_output", "custom_tool_call", "custom_tool_call_output",
-        "agent_message",
+        "agent_message", "compaction_trigger",
     }
     known_types.update(COMPACTION_ITEM_TYPES)
     for item_index in range(start + 1, len(items)):
@@ -19809,7 +20803,9 @@ def follow_up_with_tool_results(internal_calls, holder, model, session_key, t_st
 
     for tc in tool_calls:
         nm = tc["function"]["name"]
-        result = wb_webtools.execute(nm, tc["function"]["arguments"])
+        result = _execute_web_tool(nm, tc["function"]["arguments"], {
+            "allowed_accounts": allowed_accounts,
+        })
         found = wb_webtools.sources_from_result(result)
         if found:
             holder.setdefault("web_sources", []).extend(found)
@@ -19887,6 +20883,12 @@ COMPACTION_PROMPT = (
 )
 
 COMPACTION_ITEM_TYPES = ("compaction", "compaction_summary", "context_compaction")
+COMPACTION_SUMMARY_MAX_BYTES = 32 * 1024
+RESPONSES_REPLAY_RECEIPTS = frozenset((
+    "web_search_call", "file_search_call", "image_generation_call",
+    "code_interpreter_call", "computer_call", "mcp_call", "mcp_list_tools",
+    "mcp_approval_request", "mcp_approval_response",
+))
 
 
 def _has_compaction_trigger(payload):
@@ -19916,14 +20918,16 @@ def _decode_compaction_summary(blob):
         return ""
     try:
         padded = text + "=" * (-len(text) % 4)
-        obj = json.loads(base64.b64decode(padded).decode("utf-8"))
-        if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
-            return obj["summary"]
-    except Exception:
-        pass
-    # A foreign provider may hand back plain text; keep it rather than drop the
-    # only copy of the summary.
-    return text
+        obj = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True).decode("utf-8"))
+    except (ValueError, TypeError):
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("summary"), str):
+        text = obj["summary"]
+    elif (text.startswith("gAAAAA")
+          or (len(text) >= 64 and re.fullmatch(r"[A-Za-z0-9_+/=-]+", text))):
+        return ""
+    summary_bytes = text[:COMPACTION_SUMMARY_MAX_BYTES].encode("utf-8", "replace")
+    return summary_bytes[:COMPACTION_SUMMARY_MAX_BYTES].decode("utf-8", "ignore")
 
 
 def _responses_input_to_messages(payload):
@@ -19934,6 +20938,29 @@ def _responses_input_to_messages(payload):
         messages.append({"role": "system", "content": instructions})
     inp = payload.get("input")
     pending_reasoning = ""
+    assistant_target = None
+
+    def append_assistant(message, final=False):
+        nonlocal assistant_target
+        if final or (assistant_target is None and messages
+                     and messages[-1].get("role") == "assistant"):
+            # The later Chat repair pass must also respect this replay boundary.
+            message["_wb_replay_boundary"] = True
+        messages.append(message)
+        assistant_target = None if final else message
+
+    def append_tool_call(call):
+        nonlocal pending_reasoning
+        target = assistant_target
+        if target is None:
+            target = {"role": "assistant", "content": ""}
+            append_assistant(target)
+        target.setdefault("tool_calls", []).append(call)
+        if pending_reasoning:
+            target["reasoning_content"] = _append_visible_reasoning(
+                target.get("reasoning_content"), pending_reasoning)
+            pending_reasoning = ""
+
     if isinstance(inp, str):
         messages.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
@@ -19941,15 +20968,22 @@ def _responses_input_to_messages(payload):
             if isinstance(item, str):
                 messages.append({"role": "user", "content": item})
                 pending_reasoning = ""
+                assistant_target = None
                 continue
             if not isinstance(item, dict):
                 continue
             itype = item.get("type")
+            if isinstance(itype, str) and itype in RESPONSES_REPLAY_RECEIPTS:
+                continue
+            if itype not in (None, "message", "user", "reasoning",
+                             "function_call", "custom_tool_call", "additional_tools"):
+                assistant_target = None
             if itype in (None, "message", "user"):
                 body = _flatten_content(item.get("content"))
                 role = item.get("role") or "user"
                 if role == "developer":
                     role = "system"
+                final = role == "assistant" and item.get("phase") == "final_answer"
                 inline_reasoning = ""
                 inline_tool_calls = []
                 if role == "assistant":
@@ -19957,20 +20991,20 @@ def _responses_input_to_messages(payload):
                         inline_reasoning = item["reasoning_content"]
                     if isinstance(item.get("tool_calls"), list):
                         inline_tool_calls = item["tool_calls"]
-                elif pending_reasoning:
+                else:
                     pending_reasoning = ""
-                if body or inline_reasoning or inline_tool_calls:
+                    assistant_target = None
+                call_id = item.get("tool_call_id") if role == "tool" else None
+                if body or inline_reasoning or inline_tool_calls or call_id:
                     # If this is assistant text and the previous message is an assistant
                     # message (e.g. from an adjacent function_call), merge them so
                     # tool_calls and text stay in one message without breaking tool sequence.
-                    if (role == "assistant" and not pending_reasoning
-                            and messages
-                            and messages[-1].get("role") == "assistant"):
-                        prev = messages[-1]
-                        if prev.get("content"):
-                            prev["content"] = str(prev["content"]) + chr(10) + str(body)
-                        else:
-                            prev["content"] = body
+                    if (role == "assistant" and not final and not pending_reasoning
+                            and assistant_target is not None):
+                        prev = assistant_target
+                        merged_content = _merge_assistant_content(prev.get("content"), body)
+                        if merged_content is not None:
+                            prev["content"] = merged_content
                         if inline_tool_calls:
                             if "tool_calls" in prev:
                                 prev["tool_calls"].extend(inline_tool_calls)
@@ -19991,10 +21025,15 @@ def _responses_input_to_messages(payload):
                                 msg_dict["reasoning_content"] = _append_visible_reasoning(
                                     msg_dict.get("reasoning_content"), inline_reasoning)
                         if role == "tool":
-                            msg_dict["tool_call_id"] = item.get("tool_call_id") or ""
+                            msg_dict["tool_call_id"] = call_id or ""
                             if item.get("name") is not None:
                                 msg_dict["name"] = item.get("name")
-                        messages.append(msg_dict)
+                        if role == "assistant":
+                            append_assistant(msg_dict, final=final)
+                        else:
+                            messages.append(msg_dict)
+                elif final:
+                    assistant_target = None
             elif itype == "reasoning":
                 # Reasoning item from previous assistant turn in Responses API.
                 # In standard Chat Completions, reasoning is either backfilled into
@@ -20022,10 +21061,9 @@ def _responses_input_to_messages(payload):
                         or (next_type in (None, "message", "user")
                             and next_role == "assistant")
                     )
-                    if (not starts_assistant and messages
-                            and messages[-1].get("role") == "assistant"):
+                    if not starts_assistant and assistant_target is not None:
                         _merge_reasoning_content(
-                            messages[-1], {"reasoning_content": r_text})
+                            assistant_target, {"reasoning_content": r_text})
                     else:
                         pending_reasoning = (
                             pending_reasoning + chr(10) + r_text
@@ -20092,24 +21130,7 @@ def _responses_input_to_messages(payload):
                         "arguments": item.get("arguments") or "{}",
                     },
                 }
-                # Merge into previous assistant message if adjacent
-                if (not pending_reasoning and messages
-                        and messages[-1].get("role") == "assistant"):
-                    prev = messages[-1]
-                    if "tool_calls" in prev:
-                        prev["tool_calls"].append(tc_item)
-                    else:
-                        prev["tool_calls"] = [tc_item]
-                else:
-                    msg_dict = {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [tc_item],
-                    }
-                    if pending_reasoning:
-                        msg_dict["reasoning_content"] = pending_reasoning
-                        pending_reasoning = ""
-                    messages.append(msg_dict)
+                append_tool_call(tc_item)
             elif itype == "custom_tool_call":
                 # Freeform tool call coming back as conversation history.
                 raw_input = item.get("input")
@@ -20125,24 +21146,7 @@ def _responses_input_to_messages(payload):
                         "arguments": json.dumps({"input": raw_input}, ensure_ascii=False),
                     },
                 }
-                # Merge into previous assistant message if adjacent
-                if (not pending_reasoning and messages
-                        and messages[-1].get("role") == "assistant"):
-                    prev = messages[-1]
-                    if "tool_calls" in prev:
-                        prev["tool_calls"].append(tc_item)
-                    else:
-                        prev["tool_calls"] = [tc_item]
-                else:
-                    msg_dict = {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [tc_item],
-                    }
-                    if pending_reasoning:
-                        msg_dict["reasoning_content"] = pending_reasoning
-                        pending_reasoning = ""
-                    messages.append(msg_dict)
+                append_tool_call(tc_item)
             elif itype == "custom_tool_call_output":
                 # Result of a freeform tool call (e.g. apply_patch output).
                 raw_out = item.get("output")
@@ -20183,6 +21187,7 @@ def _responses_input_to_messages(payload):
                 # rest of the conversation builds on, so keep it as a system
                 # message ahead of the replayed history.
                 summary = _decode_compaction_summary(item.get("encrypted_content"))
+                pending_reasoning = ""
                 if summary.strip():
                     messages.append({
                         "role": "system",
@@ -20190,11 +21195,10 @@ def _responses_input_to_messages(payload):
                                     "(context checkpoint):" + chr(10) + chr(10)
                                     + summary.strip()),
                     })
-                    pending_reasoning = ""
             elif itype == "compaction_trigger":
                 # The control item that asks for this compaction turn. It has no
                 # message payload of its own; the caller handles the request.
-                pass
+                pending_reasoning = ""
             elif itype == "additional_tools":
                 # 由 responses_to_chat() 统一提取合并进 chat["tools"]，此处无需生成 message
                 pass
@@ -20824,7 +21828,7 @@ def chat_to_messages(obj):
         "id": _anthropic_message_id(obj.get("id")),
         "type": "message",
         "role": "assistant",
-        "model": _anthropic_text(obj.get("model")),
+        "model": wb_model_gateway.response_model(_anthropic_text(obj.get("model"))),
         "content": content,
         "stop_reason": _anthropic_stop_reason(finish),
         "stop_sequence": None,
@@ -20846,8 +21850,76 @@ def _anthropic_estimate_chat_tokens(chat):
     return sum(estimate_tokens(value) for value in values if value)
 
 
-def stream_messages_events(raw_iter, model, holder=None):
-    """Yield Anthropic Messages SSE frames from a chat-completions SSE stream."""
+def _parse_gemini_path(path):
+    """``/v1beta/models/{model}:{action}`` → (model, action)。"""
+    prefix = "/v1beta/models/"
+    if not isinstance(path, str) or not path.startswith(prefix):
+        return "", ""
+    rest = path[len(prefix):]
+    model, _, action = rest.partition(":")
+    return model.strip(), action.strip()
+
+
+def _web_blocks_from_call(call, result):
+    """一次工具执行 → server_tool_use + web_search_tool_result 两个原生块。"""
+    try:
+        args = json.loads(call.get("arguments") or "{}")
+    except Exception:
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    tool_id = "srvtoolu_%s" % uuid.uuid4().hex[:24]
+    use = {
+        "type": "server_tool_use",
+        "id": tool_id,
+        "name": call.get("name") or "web_search",
+        "input": args,
+    }
+    rows = wb_webtools.sources_from_result(result)
+    content = [{"type": "web_search_result", "title": row.get("title") or "",
+                "url": row.get("url") or ""} for row in rows]
+    result_block = {"type": "web_search_tool_result", "tool_use_id": tool_id,
+                    "content": content}
+    return [use, result_block]
+
+
+def _execute_web_tool(name, arguments, ctx=None):
+    """优先走 web 网关的 registry；未接管时回退到 wb_webtools 的本地执行器。
+
+    识别与接管条件都在 wb_webgateway.execute_tool 里判断（含旧开关
+    ``local_web_tools``），这里只负责回退，保证未启用时行为与 v2.1.3 一致。
+    """
+    try:
+        import wb_webgateway
+
+        handled = wb_webgateway.execute_tool(name, arguments, ctx)
+        if handled is not None:
+            return handled
+    except Exception as exc:
+        try:
+            log("web gateway: execute_tool failed: %s" % exc, level="WARN",
+                tag="webgateway")
+        except Exception:
+            pass
+    return wb_webtools.execute(name, arguments)
+
+
+def _web_meta_frames(meta):
+    """预检索的两个原生块（server_tool_use / web_search_tool_result）。"""
+    try:
+        import wb_webgateway.protocols.anthropic as web_anthropic
+
+        return web_anthropic.stream_prefix_frames(meta, anthropic_sse_frame)
+    except Exception:
+        return []
+
+
+def stream_messages_events(raw_iter, model, holder=None, web_meta=None):
+    """Yield Anthropic Messages SSE frames from a chat-completions SSE stream.
+
+    ``web_meta`` 非空时，在 message_start 之后先补出 server_tool_use 与
+    web_search_tool_result 两个块，并把后续块的起始索引推到 2。
+    """
     holder = holder if isinstance(holder, dict) else {}
     state = {
         "started": False,
@@ -20860,7 +21932,7 @@ def stream_messages_events(raw_iter, model, holder=None):
         "thinking_idx": None,
         "text_open": False,
         "text_idx": None,
-        "next": 0,
+        "next": 2 if web_meta else 0,
         "tools": {},
         "tool_order": [],
         "usage": None,
@@ -20871,25 +21943,28 @@ def stream_messages_events(raw_iter, model, holder=None):
 
     def ensure_start(chunk=None):
         if state["started"]:
-            return None
+            return []
         state["started"] = True
         if isinstance(chunk, dict):
             state["id"] = _anthropic_text(chunk.get("id"))
             # `model` is the client-facing id. Do not let the outbound intl
             # alias (-sg) leak into the Anthropic response.
             state["model"] = model
-        return anthropic_sse_frame("message_start", {
+        frames = [anthropic_sse_frame("message_start", {
             "message": {
                 "id": _anthropic_message_id(state["id"]),
                 "type": "message",
                 "role": "assistant",
                 "content": [],
-                "model": state["model"],
+                "model": wb_model_gateway.response_model(state["model"]),
                 "stop_reason": None,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 0, "output_tokens": 0},
             }
-        })
+        })]
+        if web_meta:
+            frames.extend(_web_meta_frames(web_meta))
+        return frames
 
     def ensure_thinking():
         frames = []
@@ -20931,19 +22006,23 @@ def stream_messages_events(raw_iter, model, holder=None):
             chunk = json.loads(data)
         except Exception:
             continue
-        if isinstance(chunk.get("error"), dict):
+        failure = _sse_error_fields(chunk)
+        if failure:
+            message, code = failure
+            status = _sse_error_status(code)
             state["failed"] = True
-            err = chunk["error"]
+            if isinstance(holder, dict):
+                holder["failed"] = True
+                holder["error_status"] = status
             yield anthropic_sse_frame("error", {
                 "error": {
-                    "type": anthropic_error_type(502),
-                    "message": _anthropic_text(err.get("message") or "upstream error"),
+                    "type": anthropic_error_type(status),
+                    "message": ("%s (code %s)" % (message, code)) if status == 400 else message,
                 }
             })
             return
-        start = ensure_start(chunk)
-        if start:
-            yield start
+        for frame in ensure_start(chunk):
+            yield frame
         # Capture usage before the choices guard: the final upstream frame
         # carries both the usage block and the finish_reason (and no delta),
         # so skipping it here would zero out every streaming usage row.
@@ -21020,11 +22099,12 @@ def stream_messages_events(raw_iter, model, holder=None):
         if finish:
             state["stop"] = _anthropic_stop_reason(finish)
     if state["failed"]:
+        if isinstance(holder, dict):
+            holder["failed"] = True
         return
     if not state["started"]:
-        start = ensure_start(None)
-        if start:
-            yield start
+        for frame in ensure_start(None):
+            yield frame
     if state["thinking_open"]:
         state["thinking_open"] = False
         yield anthropic_sse_frame("content_block_stop", {"index": state["thinking_idx"]})
@@ -21139,7 +22219,7 @@ def chat_to_response(chat_obj, model, custom_names=None, request_meta=None, name
         "object": "response",
         "created_at": int(time.time()),
         "status": "completed" if finish != "length" else "incomplete",
-        "model": model,
+        "model": wb_model_gateway.response_model(model),
         "output": output,
         "output_text": text,
         "metadata": {},
@@ -21175,7 +22255,7 @@ def reasoning_only_response(result):
 
 def stream_responses_events(upstream, model, holder):
     """Yield Responses-API SSE frames translated from chat-completions chunks."""
-    logical_model = model
+    logical_model = wb_model_gateway.response_model(model)
     resp_id, msg_id, rs_id = _new_id("resp_"), _new_id("msg_"), _new_id("rs_")
     created = int(time.time())
     seq = 0
@@ -21496,6 +22576,15 @@ def stream_responses_events(upstream, model, holder):
             chunk = json.loads(data)
         except Exception:
             continue
+        failure = _sse_error_fields(chunk)
+        if failure:
+            message, code = failure
+            holder["failed"] = True
+            holder["error_status"] = _sse_error_status(code)
+            final = resp_obj("failed")
+            final["error"] = {"code": str(code), "message": message}
+            yield ev("response.failed", {"response": final})
+            return
         u = chunk.get("usage")
         if u:
             if usage is None or (u.get("total_tokens") or 0) >= (usage.get("total_tokens") or 0):
@@ -21714,6 +22803,62 @@ def _if_none_match_hit(header_value, etag):
     return False
 
 
+def _dashboard_encoding(header):
+    """Select a representation from the client's Accept-Encoding weights."""
+    weights = {}
+    for item in header.lower().split(","):
+        name, *params = item.split(";")
+        name = name.strip()
+        if name not in ("gzip", "identity", "*"):
+            continue
+        weight = 1.0
+        for param in params:
+            key, _, value = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    weight = float(value)
+                except ValueError:
+                    weight = 0.0
+                if not 0 <= weight <= 1:
+                    weight = 0.0
+                break
+        weights[name] = min(weight, weights.get(name, 1.0))
+    gzip_weight = weights.get("gzip", weights.get("*", 0.0))
+    identity_weight = weights.get("identity", 0.0 if weights.get("*") == 0 else 1.0)
+    if gzip_weight > 0 and gzip_weight >= weights.get("identity", 0.0):
+        return "gzip"
+    return "identity" if identity_weight > 0 else None
+
+
+_dashboard_page_lock = threading.Lock()
+_dashboard_page = {"stamp": None, "variants": {}}
+
+
+def _dashboard_representation(language, encoding):
+    """Cache the two encodings of the currently installed panel and language."""
+    with _dashboard_page_lock:
+        with open(DASHBOARD_HTML, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            stamp = (DASHBOARD_HTML, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, language)
+            if stamp != _dashboard_page["stamp"]:
+                plain = fh.read().replace(
+                    b'data-ui-language="__WB_UI_LANGUAGE__"',
+                    ('data-ui-language="%s"' % language).encode("utf-8"),
+                )
+                _dashboard_page.update(stamp=stamp, plain=plain, variants={})
+        variants = _dashboard_page["variants"]
+        if encoding not in variants:
+            body = _dashboard_page["plain"]
+            if encoding == "gzip":
+                body = gzip.compress(body, compresslevel=6, mtime=0)
+            # A compressed response and its identity form have different
+            # bytes and cannot validate each other's cached representation.
+            digest = hashlib.sha256(body)
+            digest.update(repr((stamp, encoding)).encode("utf-8"))
+            variants[encoding] = body, '"' + digest.hexdigest()[:32] + '"'
+        return variants[encoding]
+
+
 def _cache_etag(kind, key, built_at):
     """给带 TTL 缓存的只读接口派生一个强校验符（ETag）。
 
@@ -21836,6 +22981,118 @@ BODYLESS_PANEL_POSTS = ("/console/toggle", "/shutdown", "/updates/check",
                         "/settings/restriction/reset",
                         "/settings/device-token/reload")
 
+def _routed_workbuddy_models(realm):
+    for model, meta in fetch_models(realm=realm):
+        yield model_entry(model, meta, realm)
+
+
+def _routed_codearts_models():
+    try:
+        return wb_codearts.model_entries(wb_codearts.load_config(ACCOUNTS_DIR))
+    except wb_codearts.CodeArtsError as exc:
+        raise RuntimeError("CodeArts catalogue unavailable") from exc
+
+
+def _routed_workbuddy_accounts(realm):
+    texts, _ = _ensure_pools()
+    return (account.uid for account in texts.accounts() if account.realm == realm) if texts else ()
+
+
+TEXT_MODEL_OPERATIONS = {
+    "chat": lambda handler, payload: handler._dispatch_chat_post("/v1/chat/completions", payload),
+    "responses": lambda handler, payload: handler._dispatch_chat_post("/v1/responses", payload),
+    "compact": lambda handler, payload: handler._dispatch_chat_post("/v1/responses/compact", payload),
+    "messages": lambda handler, payload: handler._handle_messages(payload),
+    "count_tokens": lambda handler, payload: handler._handle_messages_count_tokens(payload),
+}
+def _text_channel_provider(channel):
+    realm = channel.realm
+    open_chat = None
+    if channel.adapter == "workbuddy":
+        catalog = lambda: _routed_workbuddy_models(realm)
+        account_ids = lambda: _routed_workbuddy_accounts(realm)
+    elif channel.adapter == "codearts":
+        catalog = _routed_codearts_models
+        account_ids = lambda: (a.uid for a in wb_codearts.pool_for(
+            ACCOUNTS_DIR, trigger_auto=False).accounts)
+    elif channel.adapter == "minimax":
+        def config():
+            return wb_settings.minimax_config(ACCOUNTS_DIR)
+
+        catalog = lambda: wb_minimax.model_entries(config())
+        account_ids = lambda: (a["uid"] for a in wb_minimax.active_accounts(config()))
+
+        def open_chat(payload, *, session_key=None, allowed_accounts=None):
+            return wb_minimax.open_chat(config(), payload, allowed_accounts=allowed_accounts)
+    elif channel.adapter == "api_key":
+        def config():
+            return wb_settings.api_text_config(ACCOUNTS_DIR, realm)
+
+        catalog = lambda: wb_api_channels.model_catalog(realm, config())[0]
+        account_ids = lambda: (a["uid"] for a in wb_api_channels.active_accounts(config()))
+
+        def open_chat(payload, *, session_key=None, allowed_accounts=None):
+            return wb_api_channels.open_chat(realm, config(), payload, allowed_accounts=allowed_accounts)
+    else:
+        raise ValueError("Unknown text channel adapter: " + channel.adapter)
+    return wb_model_gateway.Provider(
+        channel.route_id, catalog, TEXT_MODEL_OPERATIONS,
+        lambda: _realm_selectable(realm), realm=realm, account_ids=account_ids, open_chat=open_chat)
+
+
+MODEL_GATEWAY = wb_model_gateway.Registry(
+    (_text_channel_provider(channel) for channel in
+     sorted(wb_channels.CHANNELS, key=lambda row: row.route_priority)),
+    banned=lambda model: is_model_banned(model))
+
+
+_panel_settings_lock = threading.Lock()
+
+
+def _apply_panel_settings_effects(effects, reply):
+    """Refresh process-local state after the settings file has been committed."""
+    global API_KEY, API_KEY_FILE_SET
+    callbacks = {
+        "reserve_credits": lambda: apply_reserve_credits(refresh=True),
+        "daily_guards": lambda: apply_daily_guards(refresh=True),
+        "expiring_window": lambda: POOL and POOL.apply_expiring_window(),
+        "pricing_wake": lambda: PRICING and PRICING.wake(),
+        "pricing_interval": lambda value: PRICING and PRICING.set_interval(value),
+        "credits_wake": lambda: CREDITS_REFRESHER and CREDITS_REFRESHER.wake(),
+        "identity_versions": wb_identity.configure_versions,
+        "clear_remaining_weights": lambda: POOL is not None and POOL.apply_remaining_weights(None),
+        "restriction_holds": clamp_restriction_holds,
+        "log_db": apply_log_db_settings,
+        "timezone": configure_timezone,
+        "updates_wake": lambda: UPDATES and UPDATES.wake(),
+        "codearts_overview": wb_codearts.invalidate_overview,
+        "codearts_models": wb_codearts.invalidate_models,
+    }
+    for action, args in effects:
+        try:
+            if action in callbacks:
+                callbacks[action](*args)
+            elif action == "legacy_api_key":
+                API_KEY, API_KEY_FILE_SET = args[0], True
+            elif action == "keep_backups":
+                reply["pruned_backups"] = wb_update_request.apply_keep_backups(*args)
+            elif action == "upstream_view":
+                reply["upstream"] = _panel_upstream_config(ACCOUNTS_DIR)
+                reply["device_token_status"] = _panel_device_token_status(ACCOUNTS_DIR)
+            elif action == "pricing_refresh" and PRICING:
+                threading.Thread(target=PRICING.run_once, daemon=True,
+                                 name="price-refresh-inherit").start()
+                reply["pricing_refresh_started"] = True
+            elif action == "reconcile_realm" and reconcile_active_realm():
+                reply["warning"] = "原旧路径默认上游已不可用，已改用 " + CURRENT_REALM
+            elif action == "restart_scheduler" and SCHEDULER:
+                SCHEDULER.stop()
+                SCHEDULER.start()
+        except Exception as exc:
+            log("settings saved; runtime update failed (%s): %s" % (action, exc), level="ERROR")
+            reply["warning"] = "设置已保存，部分运行状态未能刷新，请查看日志"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # 关掉 Nagle（对连接设 TCP_NODELAY）：响应头和响应体是两次独立 write，Nagle
@@ -21867,6 +23124,7 @@ class Handler(BaseHTTPRequestHandler):
         # it inherited the realm binding of whatever API key used the connection
         # before it - sending that request to the wrong upstream exit.
         self.key_entry = None
+        self._client_model = ""
         # 校验符同理：留着上一轮的 tag，下一次 _json() 就会把别的请求的 ETag
         # 发出去（keep-alive 上同一个 Handler 实例服务一整条连接）。
         self._json_etag = None
@@ -21911,7 +23169,12 @@ class Handler(BaseHTTPRequestHandler):
         if not hasattr(self, mname):
             self.send_error(501, "Unsupported method (%r)" % self.command)
             return
-        getattr(self, mname)()
+        try:
+            getattr(self, mname)()
+        finally:
+            # 没写用量行的调用（被限流 / 被拒 / 不记账的伪模型）在这里收尾，
+            # 面板实时视图里的每一次调用因此有始有终（见 wb_panel_events）。
+            wb_panel_events.finish_open()
         self.wfile.flush()
     def handle(self):
         try:
@@ -21923,7 +23186,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.1.3"
+    server_version = "wb-proxy/2.4.5"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -21939,8 +23202,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
         except Exception:
             pass
+        # A pasted search term may contain a credential. Keep failures visible
+        # in the access log without emitting the request list's query string.
+        if args and isinstance(args[0], str):
+            line = args[0]
+            if line.startswith("GET /usage/recent?"):
+                head, _, rest = line.partition("?")
+                _, space, version = rest.rpartition(" ")
+                args = (head + space + version, *args[1:])
         log(fmt % args)
     def _json(self, code, obj):
+        wb_panel_events.status(code)
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -22399,7 +23671,7 @@ class Handler(BaseHTTPRequestHandler):
                 supplied = supplied[1:-1].strip()
         if supplied:
             return supplied
-        for name in ("x-api-key", "api-key", "x-auth-token"):
+        for name in ("x-api-key", "api-key", "x-auth-token", "x-goog-api-key"):
             value = (self.headers.get(name) or "").strip()
             if value:
                 return value
@@ -22444,6 +23716,9 @@ class Handler(BaseHTTPRequestHandler):
         international one) earns an opaque 403 from upstream, so catch it here
         and say which key is bound where.
         """
+        route = wb_model_gateway.current_route()
+        if route is not None and route.usage_realm == realm and route.model == model:
+            return ""
         if not realm or not model:
             return ""
         if realm == "codearts":
@@ -22478,6 +23753,9 @@ class Handler(BaseHTTPRequestHandler):
         otherwise be rejected the moment the alias is rewritten to its target —
         the request would be blocked by the gateway's own convenience feature.
         """
+        route = wb_model_gateway.current_route()
+        if route is not None and route.model == model:
+            return ""
         entry = self.key_entry
         if not entry:
             return ""
@@ -22511,6 +23789,9 @@ class Handler(BaseHTTPRequestHandler):
         global switch. Returning None lets open_upstream() fall back to
         model-based detection.
         """
+        route = wb_model_gateway.current_route()
+        if route is not None:
+            return route.usage_realm
         if explicit:
             return explicit
         bound = self._key_realm()
@@ -22539,6 +23820,115 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._error(401, "invalid api key - " + hint, "invalid_request_error")
         return False
+
+    def _external_authorized(self, scope):
+        """Authenticate only against the separate external API key store."""
+        self.external_auth_status = 401
+        entry = wb_external_api.match_key(ACCOUNTS_DIR, self._supplied_key())
+        self.external_key_entry = entry
+        if entry is None:
+            self._error(401, "missing or invalid external API key",
+                        "authentication_error")
+            return False
+        if not wb_external_api.has_scope(entry, scope):
+            self.external_auth_status = 403
+            self._error(403, "external API key lacks scope %s" % scope,
+                        "insufficient_scope")
+            return False
+        return True
+
+    def _external_auth_failure_status(self):
+        return int(getattr(self, "external_auth_status", 401) or 401)
+
+    def _external_call_log(self, path, method, status, realm, started):
+        try:
+            logged_path = str(path or "")
+            if logged_path.startswith("/v1/accounts/authorize/"):
+                logged_path = "/v1/accounts/authorize/{request_id}"
+            logged_path = logged_path[:240]
+            wb_external_api.record_call(USAGE_DIR, {
+                "key_id": (getattr(self, "external_key_entry", None) or {}).get("id") or "",
+                "method": method,
+                "path": logged_path,
+                "realm": realm or "",
+                "status": int(status),
+                "elapsed_ms": int((time.time() - started) * 1000),
+            })
+        except Exception as exc:
+            log("external API call record failed: %s" % type(exc).__name__,
+                level="WARN", tag="api")
+
+    @staticmethod
+    def _external_realm(value):
+        realm = str(value or "").strip().lower()
+        return realm if realm in ("cn", "intl") else ""
+
+    def _external_error(self, path, method, realm, started, status, message, kind="invalid_request_error"):
+        self._external_call_log(path, method, status, realm, started)
+        return self._error(status, message, kind)
+
+    def _external_json(self, path, method, realm, started, status, payload):
+        self._external_call_log(path, method, status, realm, started)
+        return self._json(status, payload)
+
+    def _external_panel_required(self):
+        return self._panel_ok()
+    # ---- live call events (dashboard home) ----
+    def _get_usage_events(self):
+        """SSE：把每一次调用的开始 / 分配账号 / 结束实时推给面板首页。
+
+        面板令牌只认 X-Panel-Token 请求头，原生 EventSource 发不了自定义头，
+        所以面板用 fetch 流式读取；这里按标准 SSE 帧输出。帧的 id 是事件序号，
+        断线后浏览器带 Last-Event-ID 回来可以从环里续传，缺口太大就改发快照。
+        每条流占一个连接线程，订阅数有上限，超了回 503 让面板退回轮询。
+        """
+        if not self._authorized():
+            return
+        last_id = None
+        try:
+            raw = (self.headers.get("Last-Event-ID") or "").strip()
+            last_id = int(raw) if raw else None
+        except ValueError:
+            last_id = None
+        sub = wb_panel_events.subscribe(last_id)
+        if sub is None:
+            return self._error(503, "too many live event streams", "server_error")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        # 反向代理（Nginx / Cloudflare Tunnel）默认会攒满缓冲区再转发，
+        # 这一行告诉它们别攒：实时流攒一下就不是实时的了。
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        idle = 0.0
+        try:
+            while True:
+                frame = wb_panel_events.next_frame(sub, wb_panel_events.LIVE_INTERVAL)
+                if frame is not None and frame.get("type") == "reset":
+                    # 这条流落后太多：告诉面板重置后由它重连，服务端就此收流。
+                    self.wfile.write(wb_panel_events.render(frame).encode("utf-8"))
+                    self.wfile.flush()
+                    break
+                if frame is None:
+                    # 进度帧由任意一条在线的流代发，不另起线程。
+                    wb_panel_events.live_due()
+                    idle += wb_panel_events.LIVE_INTERVAL
+                    if idle >= SSE_HEARTBEAT_SECONDS:
+                        idle = 0.0
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    continue
+                idle = 0.0
+                self.wfile.write(wb_panel_events.render(frame).encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                OSError):
+            pass
+        finally:
+            wb_panel_events.unsubscribe(sub)
+
     # ---- web panel access ----
     def _panel_token(self):
         """Session token from the X-Panel-Token header.
@@ -22555,7 +23945,7 @@ class Handler(BaseHTTPRequestHandler):
         Model listings stay reachable with the API key alone so that plain
         OpenAI clients can keep discovering models.
         """
-        if path.startswith("/accounts"):
+        if path in ("/panel/model-catalog", "/panel/deepseek/balance", "/panel/channel-balance") or path.startswith("/accounts"):
             return True
         if path.startswith("/usage") or path.startswith("/v1/usage"):
             return True
@@ -22638,6 +24028,17 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if path == "/v1/models":
+            return self._get_routed_models()
+        if path == "/v1/accounts":
+            return self._get_external_accounts(query)
+        if path.startswith("/v1/accounts/authorize/"):
+            request_id = path[len("/v1/accounts/authorize/"):].strip("/")
+            return self._get_external_authorize_status(request_id)
+        if path == "/api/external/keys":
+            return self._get_external_keys()
+        if path == "/api/external/call-records":
+            return self._get_external_call_records(query)
         # 媒体任务/目录/产物与文本模型清单、文本统计各走各的入口。
         # 媒体入口上的 /v1/models 必须拒绝，否则客户端会以为这个实例也能对话；
         # 文本入口上的媒体查询同样拒绝，避免把「没有媒体号」误报成媒体功能坏了。
@@ -22647,10 +24048,11 @@ class Handler(BaseHTTPRequestHandler):
             or path in ("/v1/media/models", "/media/models")
         )
         is_text_route = path in (
-            "/v1/models", "/models", "/v1/balance-summary",
-            "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
+            "/panel/model-catalog", "/models", "/v1/balance-summary",
+            "/usage", "/v1/usage", "/usage/recent", "/usage/events",
+            "/usage/analytics",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
-            "/usage/timeseries", "/activity/history",
+            "/usage/timeseries", "/usage/board", "/activity/history",
         )
         if is_media_route and not wb_pool_scope.entry_allows(
                 wb_pool_scope.SCOPE_MEDIA):
@@ -22678,6 +24080,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_dashboard()
         if path == "/panel/status":
             return self._get_panel_status()
+        if path in ("/panel/deepseek/balance", "/panel/channel-balance"):
+            realm = "deepseek" if path == "/panel/deepseek/balance" else query.get("channel", [""])[0]
+            return self._get_channel_balance(realm, query.get("uid", [""])[0])
+        if path == "/panel/minimax/quota":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            config = wb_settings.minimax_config(ACCOUNTS_DIR)
+            uid = query.get("uid", [""])[0]
+            account = next((a for a in config["accounts"] if a["uid"] == uid), None) if uid else config
+            if account is None:
+                return self._error(404, "MiniMax account was not found")
+            try:
+                windows = wb_minimax.quota(account)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    return self._error(exc.code, exc.reason)
+            return self._json_panel(200, {"windows": windows})
         if path == "/console/state":
             return self._get_console_state()
         if path == "/health":
@@ -22690,8 +24109,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_codearts_accounts()
         if path == "/v1/balance-summary":
             return self._get_v1_balance_summary()
-        if path in ("/v1/models", "/models"):
-            return self._get_v1_models()
+        if path in ("/panel/model-catalog", "/models"):
+            return self._get_v1_models(force_refresh=query.get("refresh") == ["1"],
+                                       include_official=path == "/panel/model-catalog")
         if path == "/v1/media/tasks":
             return self._get_media_tasks(query)
         if path.startswith("/v1/videos/"):
@@ -22702,6 +24122,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_media_models(query)
         if path in ("/usage", "/v1/usage"):
             return self._get_v1_usage(query)
+        if path == "/usage/events":
+            return self._get_usage_events()
         if path == "/usage/recent":
             return self._get_usage_recent(query)
         if path == "/accounts/credits/detail":
@@ -22718,6 +24140,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_login_poll(query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
+        if path == "/usage/board":
+            return self._get_usage_board(query)
         if path == "/usage/by-account":
             return self._get_usage_by_account()
         if path == "/usage/remaining":
@@ -22758,7 +24182,10 @@ class Handler(BaseHTTPRequestHandler):
             # ?realm=intl|cn：看板把当前视图（以及所选 Key 绑定的出口）带上来，
             # 后端据此挑该出口的目录；不带就退回 Key 绑定、再退回全局出口
             # （见 _agents_realm）。
-            return self._get_agents({"realm": (query.get("realm") or [""])[0]})
+            return self._get_agents({
+                "realm": (query.get("realm") or [""])[0],
+                "key_id": (query.get("key_id") or [""])[0],
+            })
         if path == "/agents/model-selection":
             return self._get_agents_model_selection()
         if path == "/agents/available":
@@ -22766,6 +24193,18 @@ class Handler(BaseHTTPRequestHandler):
             # wb_agents、不做任何探测（issue #246）。
             return self._json(200, {"enabled": self._agents_client_allowed()})
         return self._error(404, "not found", "invalid_request_error")
+    def _get_channel_balance(self, realm, uid):
+        try:
+            return self._json_panel(200, wb_channel_accounts.balance(ACCOUNTS_DIR, realm, uid))
+        except LookupError as exc:
+            return self._error(404, str(exc))
+        except urllib.error.HTTPError as exc:
+            if exc.fp is not None:
+                exc.close()
+            return self._error(502, "Upstream rejected the balance query")
+        except (OSError, ValueError):
+            return self._error(502, "Could not retrieve the upstream balance")
+
     def _get_dashboard(self):
         return self._dashboard()
 
@@ -22774,6 +24213,7 @@ class Handler(BaseHTTPRequestHandler):
         # show the login screen before it can hold a session.
         crypto_ok, crypto_reason = wb_settings.check_pbkdf2_available()
         info = {
+            "version": running_version(),
             "panel_password_required": True,
             "panel_password_is_default": wb_settings.panel_password_is_default(ACCOUNTS_DIR),
             "authenticated": self._panel_ok(),
@@ -22791,6 +24231,355 @@ class Handler(BaseHTTPRequestHandler):
         # 按钮不再 spawn 进程，而是在新窗口打开运行日志页。这样 Windows /
         # macOS / 容器走同一条路，不存在「当前环境开不了窗口」的伪状态（#427）。
         return self._json(200, {"supported": True, "mode": "web", "visible": False})
+
+    def _messages_web_loop(self, chat_req, session_key, req_realm, explicit_realm,
+                           model, want_stream, fp, t_start, web_meta):
+        """Anthropic server tool 的多轮执行。
+
+        模型自己决定搜什么：网关把声明换成同名 function，上游产出 tool call
+        后本地执行、把结果喂回，再请求一轮，直到模型不再调用或达到 max_uses。
+        最后把每一轮的调用与结果编回 server_tool_use / web_search_tool_result
+        两个原生块，客户端看到的就是官方形状。
+        """
+        convo = list(chat_req.get("messages") or [])
+        try:
+            max_uses = int(web_meta.get("max_uses") or 5)
+        except (TypeError, ValueError):
+            max_uses = 5
+        max_uses = max(1, min(10, max_uses))
+        blocks = []
+        chat_obj = None
+        account = None
+        effort = None
+        rounds = 0
+        for round_number in range(max_uses):
+            body = dict(chat_req)
+            body["messages"] = convo
+            body["stream"] = False
+            if round_number == max_uses - 1:
+                kept = [t for t in body.get("tools") or []
+                        if not wb_webtools.is_internal_tool(tool_name_of(t))]
+                if kept:
+                    body["tools"] = kept
+                else:
+                    body.pop("tools", None)
+            upstream, account, effort = open_upstream_with_fallback(
+                body, session_key=session_key, target_realm=req_realm,
+                allow_realm_fallback=not explicit_realm,
+                **key_open_kwargs(getattr(self, "key_entry", None)))
+            with upstream:
+                chat_obj = aggregate_stream(upstream, model, None)
+            calls = internal_calls_from_chat(chat_obj, web_tools=True)
+            if not calls:
+                break
+            message = (((chat_obj.get("choices") or [{}])[0]) or {}).get("message") or {}
+            tool_calls = []
+            tool_messages = []
+            for index, call in enumerate(calls):
+                call_id = "call_web_%d_%d_%d" % (int(t_start * 1000) % 1000000,
+                                                 round_number, index)
+                tool_calls.append({
+                    "id": call_id, "type": "function",
+                    "function": {"name": call.get("name"),
+                                 "arguments": call.get("arguments") or "{}"},
+                })
+                outcome = _execute_web_tool(
+                    call.get("name"), call.get("arguments"),
+                    {"key_entry": getattr(self, "key_entry", None),
+                     "key_id": self._key_id(),
+                     "allowed_accounts": self._key_allowed_accounts()})
+                tool_messages.append({"role": "tool", "tool_call_id": call_id,
+                                      "name": call.get("name"), "content": outcome})
+                blocks.extend(_web_blocks_from_call(call, outcome))
+            convo = convo + [{"role": "assistant",
+                              "content": message.get("content"),
+                              "tool_calls": tool_calls}] + tool_messages
+            rounds += 1
+
+        if chat_obj is None:
+            return self._anthropic_error(502, "no upstream response", "api_error")
+        result = chat_to_messages(chat_obj)
+        if blocks:
+            content = result.get("content")
+            result["content"] = blocks + (list(content) if isinstance(content, list) else [])
+            usage = result.get("usage")
+            if not isinstance(usage, dict):
+                usage = {}
+                result["usage"] = usage
+            tool_uses = sum(1 for block in blocks
+                            if block.get("type") == "server_tool_use")
+            usage["server_tool_use"] = {"web_search_requests": max(1, tool_uses)}
+        wall = int((time.time() - t_start) * 1000)
+        try:
+            record_upstream_usage(None, model, chat_obj.get("usage"), stream=False,
+                                  elapsed_ms=wall, fp=fp,
+                                  account=account.uid if account else None,
+                                  realm=req_realm, key=self._key_id(), effort=effort)
+        except Exception:
+            pass
+        if not want_stream:
+            return self._json(200, result)
+        return self._send_anthropic_result_sse(result)
+
+    def _send_anthropic_result_sse(self, result):
+        """把已经完整的 Anthropic 消息编成 SSE，一次发完再关连接。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        if cors_origin_allowed(self.path):
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        usage = result.get("usage") or {}
+        frames = [anthropic_sse_frame("message_start", {
+            "message": {
+                "id": result.get("id") or _new_id("msg_"),
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": result.get("model"),
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": usage.get("input_tokens") or 0,
+                          "output_tokens": 0},
+            }
+        })]
+        for index, block in enumerate(result.get("content") or []):
+            kind = str(block.get("type") or "")
+            if kind == "server_tool_use":
+                frames.append(anthropic_sse_frame("content_block_start", {
+                    "index": index,
+                    "content_block": {"type": "server_tool_use", "id": block.get("id"),
+                                      "name": block.get("name"), "input": {}},
+                }))
+                frames.append(anthropic_sse_frame("content_block_delta", {
+                    "index": index,
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": json.dumps(block.get("input") or {},
+                                                         ensure_ascii=False)},
+                }))
+            elif kind == "text":
+                frames.append(anthropic_sse_frame("content_block_start", {
+                    "index": index, "content_block": {"type": "text", "text": ""},
+                }))
+                frames.append(anthropic_sse_frame("content_block_delta", {
+                    "index": index,
+                    "delta": {"type": "text_delta", "text": block.get("text") or ""},
+                }))
+            else:
+                frames.append(anthropic_sse_frame("content_block_start", {
+                    "index": index, "content_block": block,
+                }))
+            frames.append(anthropic_sse_frame("content_block_stop", {"index": index}))
+        frames.append(anthropic_sse_frame("message_delta", {
+            "delta": {"stop_reason": result.get("stop_reason") or "end_turn",
+                      "stop_sequence": None},
+            "usage": usage,
+        }))
+        frames.append(anthropic_sse_frame("message_stop", {}))
+        try:
+            for frame in frames:
+                self.wfile.write(frame)
+            self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
+
+    def _route_gemini(self, path):
+        """Gemini generateContent / streamGenerateContent。"""
+        if not self._authorized():
+            return
+        _panel_trace(self, path)
+        payload = self._payload_or_error()
+        if payload is None:
+            return
+        model, action = _parse_gemini_path(path)
+        model = urllib.parse.unquote(model)
+        if action not in ("generateContent", "streamGenerateContent"):
+            return self._routed_gemini_error(404, "unknown Gemini model action")
+        if not wb_pool_scope.entry_allows(wb_pool_scope.SCOPE_TEXT):
+            return self._routed_gemini_error(503, "this listener does not serve text models")
+        try:
+            self._resolve_routed_model(model, wb_model_gateway.CHAT)
+        except wb_model_gateway.RouteError as exc:
+            return self._routed_gemini_error(exc.status, str(exc))
+        wb_panel_events.meta(model, action == "streamGenerateContent")
+        meta = None
+        try:
+            import wb_webgateway
+            from wb_webgateway.protocols import gemini as gemini_proto
+
+            registry = wb_webgateway.current()
+            if registry is not None:
+                cfg = wb_webgateway._config(registry)
+                if cfg.get("enabled") and "gemini" in (cfg.get("inject_protocols") or []):
+                    payload, meta = gemini_proto.prepare(payload, registry, cfg, {
+                        "key_entry": getattr(self, "key_entry", None),
+                        "key_id": self._key_id()})
+            chat_body = gemini_proto.to_chat(payload, model)
+        except Exception as exc:
+            return self._json(500, {"error": {"code": 500, "message": str(exc),
+                                            "status": "INTERNAL"}})
+        chat_resp = self._call_self_chat(chat_body)
+        if isinstance(chat_resp, dict) and chat_resp.get("error"):
+            status = chat_resp.get("_gateway_http_status", 502)
+            detail = chat_resp["error"]
+            return self._routed_gemini_error(
+                status, detail.get("message") if isinstance(detail, dict) else str(detail))
+        out = gemini_proto.from_chat(chat_resp, meta, model)
+        if action == "streamGenerateContent" or "alt=sse" in (self.path or ""):
+            data = gemini_proto.sse_payload(out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except Exception:
+                pass
+            return
+        return self._json(200, out)
+
+    def _routed_gemini_error(self, code, message):
+        status = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
+                  404: "NOT_FOUND", 429: "RESOURCE_EXHAUSTED", 503: "UNAVAILABLE"}
+        return self._json(code, {"error": {"code": code, "message": message,
+                                           "status": status.get(code, "INTERNAL")}})
+
+    def _call_self_chat(self, body):
+        """Run the converted request through the matching local Chat API."""
+        port = self.server.server_address[1]
+        path = "/v1/chat/completions"
+        if pinned_ref():
+            path = "/u/" + urllib.parse.quote(pinned_ref(), safe="") + path
+        url = "http://127.0.0.1:%d%s" % (port, path)
+        headers = {"Content-Type": "application/json"}
+        auth = self.headers.get("Authorization")
+        if auth:
+            headers["Authorization"] = auth
+        for name in ("X-Panel-Token", "X-Session-Id", "X-Conversation-Id"):
+            value = self.headers.get(name)
+            if value:
+                headers[name] = value
+        supplied = self._supplied_key() if not auth else ""
+        if supplied:
+            headers["Authorization"] = "Bearer " + supplied
+        # 让内部那一次 chat 调用并入外层调用的实时记录（见 _panel_trace）。
+        outer_trace = wb_panel_events.current_id()
+        if outer_trace:
+            headers["X-WB-Trace"] = outer_trace
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            try:
+                result = json.loads(exc.read().decode("utf-8", "replace"))
+            except Exception:
+                result = {"error": {"code": exc.code, "message": "chat call failed"}}
+            if not isinstance(result, dict) or not result.get("error"):
+                result = {"error": {"message": "chat call failed"}}
+            result["_gateway_http_status"] = exc.code
+            return result
+        except Exception as exc:
+            return {"error": {"code": 502, "message": str(exc)}}
+
+    def _route_web_gateway(self, path):
+        """能力端点：/v1/tools/search | fetch | search_fetch。
+
+        鉴权走既有 ``_authorized``，key 的身分随 ctx 传给 registry，
+        账号白名单与按 key 限流才有依据。
+        """
+        if not self._authorized():
+            return
+        _panel_trace(self, path)
+        started = time.monotonic()
+        payload = self._payload_or_error()
+        if payload is None:
+            return
+        try:
+            import wb_webgateway
+        except Exception as exc:
+            return self._error(503, "web gateway unavailable (%s)" % type(exc).__name__)
+        key_id = self._key_id()
+        ctx = {
+            "key_entry": getattr(self, "key_entry", None),
+            "key_id": key_id,
+        }
+        status, body = wb_webgateway.handle(path, payload, ctx)
+        request_id = uuid.uuid4().hex
+        model = "wb-" + path.rsplit("/", 1)[-1].replace("_", "-")
+        meta = {"elapsed_ms": (time.monotonic() - started) * 1000,
+                "key": key_id, "kind": "web", "request_id": request_id,
+                "realm": self._request_realm() or CURRENT_REALM}
+        if 200 <= status < 300:
+            record_usage(model, {"credit": 0}, stream=False, status=status, **meta)
+        else:
+            code = (body.get("error") or {}).get("code") or "web_tool_error"
+            record_error(model, status, code, usage={"credit": 0}, **meta)
+        previous_headers = self._json_extra_headers
+        self._json_extra_headers = (("X-Request-Id", request_id),)
+        try:
+            return self._json(status, body)
+        finally:
+            self._json_extra_headers = previous_headers
+
+    def _maybe_web_model(self, payload, is_messages_route):
+        """伪模型：model 是 wb-search / wb-fetch / wb-search-fetch 时短路。
+
+        返回 True 表示已经把响应写出去（成功或失败），调用方直接 return。
+        这三个 id 不进别名表，也不占 chat 的并发槽：它们不发往上游模型。
+        """
+        if not isinstance(payload, dict):
+            return False
+        model = str(payload.get("model") or "").strip()
+        if not model:
+            return False
+        try:
+            import wb_webgateway
+
+            if not wb_webgateway.is_web_model(model):
+                return False
+        except Exception:
+            return False
+        protocol = "messages" if is_messages_route else "chat"
+        ctx = {"key_entry": getattr(self, "key_entry", None), "key_id": self._key_id()}
+        status, body = wb_webgateway.handle_model(model, payload, protocol, ctx)
+        if status != 200:
+            message = (body.get("error") or {}).get("message") or "web model failed"
+            if protocol == "messages":
+                self._anthropic_error(status, message, "invalid_request_error")
+            else:
+                self._json(status, body)
+            return True
+        if protocol == "messages" or payload.get("stream") is not True:
+            self._json(status, body)
+            return True
+        self._send_web_stream(model, body)
+        return True
+
+    def _send_web_stream(self, model, body):
+        """伪模型的流式收尾：结果已经在手里，一次发完再关连接。"""
+        try:
+            import wb_webgateway.models as web_models
+        except Exception:
+            return self._json(200, body)
+        data = web_models.sse_lines(body, model).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        if cors_origin_allowed(self.path):
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
 
     def _route_console_toggle(self):
         # 按钮的 `{}` body 已在 do_POST 分发前排空（见 BODYLESS_PANEL_POSTS）。
@@ -22876,11 +24665,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_realm(self):
         options = realm_options()
-        if CURRENT_REALM not in options:
-            # 配置被删/关闭后，持久化的出口可能已经不在选项里。收敛到 intl，
-            # 否则看板会显示一个自己都解释不了的 current。
-            save_persisted_realm("intl")
-        return self._json(200, {"current": CURRENT_REALM, "options": options})
+        reconcile_active_realm(options)
+        return self._json(200, {"current": CURRENT_REALM if options else "", "options": options})
 
     def _get_codearts_models(self):
         """CodeArts 出口的模型目录：实时拉 codearts2api，失败回退缓存。"""
@@ -22906,12 +24692,78 @@ class Handler(BaseHTTPRequestHandler):
         }
         return self._json(200, payload)
 
-    def _get_v1_models(self):
+    def _get_routed_models(self):
+        if not self._authorized():
+            return
+        if not wb_pool_scope.entry_allows(wb_pool_scope.SCOPE_TEXT):
+            return self._error(503, "this listener does not serve text models", "pool_boundary")
+        account = pinned_account()
+        blocked = self._key_account_error(account)
+        if blocked:
+            return self._error(403, blocked, "permission_error")
+        if (account is None and self._key_realm() in ("", wb_minimax.ROUTE)
+                and wb_settings.key_allowed_accounts(self.key_entry) is None):
+            wb_minimax.refresh_catalog(wb_settings.minimax_config(ACCOUNTS_DIR))
+        models, unavailable = MODEL_GATEWAY.catalog(
+            self.key_entry, account.realm if account else None)
+        if account is not None:
+            models = [entry for entry in models
+                      if not account.model_disabled(entry["upstream_model"])]
+        if unavailable and not models:
+            return self._error(503, "model catalogues unavailable: " + ", ".join(unavailable))
+        return self._json(200, {"object": "list", "data": models,
+                               "unavailable_routes": unavailable})
+
+    def _resolve_routed_model(self, model, operation):
+        account = pinned_account()
+        blocked = self._key_account_error(account)
+        if blocked:
+            raise wb_model_gateway.RouteError(403, "account_not_allowed", blocked)
+        return MODEL_GATEWAY.resolve(model, operation, self.key_entry,
+                                     account.realm if account else None)
+
+    def _get_v1_models(self, *, force_refresh=False, include_official=False):
         if not self._authorized():
             return
         req_realm = self._request_realm() or CURRENT_REALM
+        if req_realm in ("intl", "cn") and not _realm_selectable(req_realm):
+            return self._json(200, {"object": "list", "data": [], "realm": req_realm})
         if req_realm == "codearts":
             return self._get_codearts_models()
+        if req_realm in wb_channels.API_KEY_REALMS:
+            config = wb_settings.api_text_config(ACCOUNTS_DIR, req_realm)
+            _, meta = wb_api_channels.model_catalog(req_realm, config, force=force_refresh)
+            account = pinned_account()
+            data, _ = MODEL_GATEWAY.catalog(self.key_entry, account.realm if account else None,
+                                            route_id=wb_channels.BY_REALM[req_realm].route_id)
+            for entry in data:
+                entry["client_model_id"] = entry["id"]
+            return self._json(200, {"object": "list", "data": data,
+                                    "realm": req_realm, "catalog": meta})
+        if req_realm == wb_minimax.ROUTE:
+            config = wb_settings.minimax_config(ACCOUNTS_DIR)
+            wb_minimax.refresh_catalog(config, force=force_refresh)
+            account = pinned_account()
+            data, _ = MODEL_GATEWAY.catalog(
+                self.key_entry, account.realm if account else None, route_id=wb_minimax.ROUTE)
+            for entry in data:
+                entry["name"] = entry["upstream_model"]
+                entry["client_model_id"] = entry["id"]
+            if include_official:
+                enabled = {entry["upstream_model"]: entry for entry in data}
+                data = []
+                for entry in wb_minimax.official_model_entries(config):
+                    model = entry["id"]
+                    if model in enabled:
+                        data.append(enabled.pop(model))
+                    else:
+                        data.append(dict(entry, id=wb_minimax.ROUTE + "/" + model,
+                                         name=model, upstream_model=model,
+                                         route_id=wb_minimax.ROUTE, route_realm=wb_minimax.ROUTE,
+                                         catalog_only=True))
+                data.extend(enabled.values())
+            return self._json(200, {"object": "list", "data": data,
+                                    "realm": req_realm, "catalog": wb_minimax.catalog_meta(config)})
         try:
             entries = fetch_models(realm=req_realm)
         except Exception as exc:
@@ -22923,6 +24775,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         data = [model_entry(mid, meta, req_realm) for mid, meta in entries]
+        try:
+            # web 网关开启时，把三个伪模型（wb-search / wb-fetch /
+            # wb-search-fetch）一起列出来，客户端才能在下拉框里选到。
+            import wb_webgateway
+
+            if wb_settings.web_gateway(ACCOUNTS_DIR).get("enabled"):
+                data.extend(wb_webgateway.web_model_entries())
+        except Exception:
+            pass
         try:
             # 别名开关关着时 effective_model_aliases() 返回空表：别名既不进
             # 清单也不改写请求，原模型名照旧可用。
@@ -22987,7 +24848,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         realm = self._request_realm() or CURRENT_REALM
-        return self._json(200, credit_balance_summary(realm))
+        return self._json(200, credit_balance_summary(
+            realm, allowed_accounts=self._key_allowed_accounts()))
 
     def _get_v1_usage(self, query):
         if not self._authorized():
@@ -23015,14 +24877,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             page = 1
         req_realm = query.get('realm', [None])[0] or self.headers.get('X-Realm') or CURRENT_REALM
-        # 四个过滤维度由面板「请求列表」上的下拉发来。空值当没填：下拉的「全部」
-        # 就是空字符串，省得前端还要区分「没这个参数」和「参数为空」。
+        # 列表搜索与精确筛选共用一组参数，空值表示不限制。
         def _pick(name):
             return ((query.get(name) or [""])[0] or "").strip() or None
-        return self._json_panel(200, recent_usage(
-            limit, realm=req_realm, page=page,
-            account=_pick("account"), model=_pick("model"),
-            key=_pick("key"), outcome=_pick("outcome")))
+        args = (limit, req_realm, page, _pick("account"), _pick("model"),
+                _pick("key"), _pick("outcome"), (_pick("q") or "")[:RECENT_QUERY_MAX],
+                (_pick("before") or "")[:64])
+        if query.get("watch") == ["1"]:
+            return self._json_panel(200, _versioned_recent_reply(
+                args, (query.get("rev") or [None])[0]))
+        return self._json_panel(200, recent_usage(*args))
 
     def _get_activity_history(self, query):
         """账号每日活动的结构化历史（issue #34）。只读，供面板的签到记录用。
@@ -23168,6 +25032,197 @@ class Handler(BaseHTTPRequestHandler):
             return self._download(name, doc)
         return self._json(200, doc)
 
+    def _get_external_accounts(self, query):
+        started = time.time()
+        path = self.path.split("?")[0]
+        if not self._external_authorized("account:read"):
+            if self._external_auth_failure_status() != 401:
+                self._external_call_log(
+                    path, "GET", self._external_auth_failure_status(), "", started)
+            return
+        realm = self._external_realm((query.get("realm") or [""])[0])
+        if not realm:
+            return self._external_error(path, "GET", "", started, 400,
+                                        "realm must be cn or intl")
+        if POOL is None:
+            return self._external_error(path, "GET", realm, started, 503,
+                                        "account pool unavailable", "api_error")
+        try:
+            rows = [wb_external_api.sanitize_account(row)
+                    for row in account_views(realm=realm)]
+        except Exception as exc:
+            log("external API account list failed: %s" % str(exc)[:240],
+                level="WARN", tag="api")
+            return self._external_error(path, "GET", realm, started, 503,
+                                        "account list unavailable",
+                                        "api_error")
+        return self._external_json(path, "GET", realm, started, 200,
+                                   {"object": "list", "realm": realm,
+                                    "accounts": rows})
+
+    def _get_external_authorize_status(self, request_id):
+        started = time.time()
+        path = self.path.split("?")[0]
+        if not self._external_authorized("account:auth"):
+            if self._external_auth_failure_status() != 401:
+                self._external_call_log(
+                    path, "GET", self._external_auth_failure_status(), "", started)
+            return
+        key_id = (getattr(self, "external_key_entry", None) or {}).get("id") or ""
+        claimed = EXTERNAL_AUTH_REQUESTS.claim_poll(request_id, key_id)
+        if claimed is None:
+            return self._external_error(path, "GET", "", started, 404,
+                                        "unknown authorization request",
+                                        "not_found")
+        item, should_poll = claimed
+        realm = item.get("realm") or ""
+        result = item.get("result")
+        if should_poll:
+            if POOL is None:
+                EXTERNAL_AUTH_REQUESTS.release_poll(request_id, key_id)
+                return self._external_error(path, "GET", realm, started, 503,
+                                            "account pool unavailable", "api_error")
+            try:
+                result = POOL.poll_login(item.get("state"))
+            except Exception as exc:
+                log("external API authorization poll failed: %s" % str(exc)[:240],
+                    level="WARN", tag="api")
+                result = {"status": "error",
+                          "message": "could not query authorization status"}
+            status = str((result or {}).get("status") or "pending")
+            if status == "ok":
+                result = {
+                    "status": "ok",
+                    "account": wb_external_api.sanitize_account(
+                        (result or {}).get("account") or {}),
+                }
+                finished = EXTERNAL_AUTH_REQUESTS.finish(
+                    request_id, result, key_id)
+                if finished is not None:
+                    result = finished.get("result") or result
+            elif status in ("expired", "error", "unknown"):
+                result = {"status": status,
+                          "message": "authorization failed"}
+                finished = EXTERNAL_AUTH_REQUESTS.finish(
+                    request_id, result, key_id)
+                if finished is not None:
+                    result = finished.get("result") or result
+            else:
+                EXTERNAL_AUTH_REQUESTS.release_poll(request_id, key_id)
+                result = {"status": "pending",
+                          "message": "waiting for browser login"}
+        elif result is None:
+            # Another request owns the single upstream poll.  Return promptly
+            # instead of duplicating the login-state exchange.
+            result = {"status": "pending",
+                      "message": "authorization check in progress"}
+        payload = {"request_id": request_id, "realm": realm}
+        payload.update(result or {"status": "pending"})
+        return self._external_json(path, "GET", realm, started, 200, payload)
+
+    def _get_external_keys(self):
+        if not self._panel_ok():
+            return self._error(401, "panel password required", "invalid_request_error")
+        live = wb_external_api.list_keys(ACCOUNTS_DIR)
+        deleted = wb_external_api.list_keys(ACCOUNTS_DIR, include_deleted=True)
+        deleted = [row for row in deleted if row.get("deleted_at")]
+        return self._json(200, {
+            "keys": [wb_external_api.panel_key_view(row) for row in live],
+            "deleted_keys": [wb_external_api.panel_key_view(row) for row in deleted],
+            "scopes": list(wb_external_api.SUPPORTED_SCOPES),
+        })
+
+    def _get_external_call_records(self, query):
+        if not self._panel_ok():
+            return self._error(401, "panel password required", "invalid_request_error")
+        # 默认走服务端分页；只有明确传入旧的 limit 参数时才保留兼容形状。
+        if "page" in query or "page_size" in query or "limit" not in query:
+            try:
+                page = int((query.get("page") or ["1"])[0])
+            except (TypeError, ValueError):
+                page = 1
+            try:
+                page_size = int((query.get("page_size") or ["20"])[0])
+            except (TypeError, ValueError):
+                page_size = 20
+            result = wb_external_api.recent_calls_page(
+                USAGE_DIR, page=page, page_size=page_size)
+        else:
+            # Keep the old limit-only read shape usable for older panel clients.
+            try:
+                limit = int((query.get("limit") or ["100"])[0])
+            except (TypeError, ValueError):
+                limit = 100
+            limit = max(1, min(wb_external_api.CALL_LOG_MAX_RECORDS, limit))
+            ordered = wb_external_api.recent_calls(
+                USAGE_DIR, limit=wb_external_api.CALL_LOG_MAX_RECORDS)
+            rows = ordered[:limit]
+            result = {
+                "records": rows,
+                "page": 1,
+                "page_size": limit,
+                "total": len(ordered),
+                "pages": 1,
+            }
+        rows = result["records"]
+        names = {row.get("id"): row.get("name") for row in
+                 wb_external_api.list_keys(ACCOUNTS_DIR, include_deleted=True)}
+        for row in rows:
+            row["key_name"] = names.get(row.get("key_id")) or "已删除 Key"
+        return self._json_panel(200, result)
+
+    def _handle_external_keys_post(self):
+        if not self._panel_ok():
+            return self._error(401, "panel password required", "invalid_request_error")
+        payload = self._payload_or_error()
+        if payload is None:
+            return
+        action = str(payload.get("action") or "create").strip().lower()
+        current = wb_external_api.list_keys(ACCOUNTS_DIR)
+        by_id = {row.get("id"): row for row in current}
+        if action == "create":
+            name = str(payload.get("name") or "").strip() or "未命名"
+            scopes = wb_external_api._clean_scopes(payload.get("scopes"))
+            if not scopes:
+                return self._error(400, "at least one supported scope is required",
+                                   "invalid_request_error")
+            secret = wb_external_api.new_key()
+            saved = wb_external_api.save_keys(
+                ACCOUNTS_DIR,
+                [{"name": name, "key": secret, "scopes": scopes, "enabled": True}],
+                delete_ids=[],
+            )
+            row = next((item for item in saved if item.get("key") == secret), None)
+            return self._json(200, {"key": secret,
+                                    "entry": wb_external_api.panel_key_view(row or {})})
+        wanted = str(payload.get("id") or "").strip()
+        old = by_id.get(wanted)
+        if old is None:
+            return self._error(404, "no such external API key", "not_found")
+        if action == "delete":
+            wb_external_api.save_keys(ACCOUNTS_DIR, [], delete_ids=[wanted])
+            return self._json(200, {"deleted": True, "id": wanted})
+        if action != "update":
+            return self._error(400, "unknown external API key action", "invalid_request_error")
+        updated = dict(old)
+        if "name" in payload:
+            updated["name"] = str(payload.get("name") or "").strip() or old.get("name")
+        if "scopes" in payload:
+            scopes = wb_external_api._clean_scopes(payload.get("scopes"))
+            if not scopes:
+                return self._error(400, "at least one supported scope is required",
+                                   "invalid_request_error")
+            updated["scopes"] = scopes
+        if "enabled" in payload:
+            updated["enabled"] = payload.get("enabled") is not False
+        saved = wb_external_api.save_keys(ACCOUNTS_DIR, [updated], delete_ids=[])
+        row = next((item for item in saved if item.get("id") == wanted), None)
+        if row is None:
+            # Deleting a key wins over an update built from a stale panel
+            # snapshot.  Never acknowledge a credential that no longer exists.
+            return self._error(404, "no such external API key", "not_found")
+        return self._json(200, {"entry": wb_external_api.panel_key_view(row)})
+
     def _get_accounts_login_poll(self, query):
         if not self._authorized():
             return
@@ -23185,6 +25240,27 @@ class Handler(BaseHTTPRequestHandler):
                                             since=req_since, until=req_until),
             lambda: usage_analytics_etag(realm=req_realm, range=req_range,
                                          since=req_since, until=req_until))
+
+    def _get_usage_board(self, query):
+        if not self._authorized():
+            return
+        if USAGE_BOARD is None:
+            return self._error(503, "Usage dashboard is starting", "server_error")
+        period, since, until = range_query(query)
+        period = period if period in ("today", "d3", "week", "month", "d30", "all", "custom") else "today"
+        if period != "custom":
+            since = until = None
+        else:
+            since, until = range_window(period, since, until)
+            if any(value is not None and (not math.isfinite(value) or value > 253402300799)
+                   for value in (since, until)):
+                return self._error(400, "Invalid usage range", "invalid_request_error")
+        closed = period == "custom" and until is not None and until <= time.time()
+        return self._json_panel(200, USAGE_BOARD.request(
+            (period, since, until), (query.get("rev") or [None])[0],
+            (query.get("matrix_rev") or [None])[0],
+            preview_revision=(query.get("preview_rev") or [None])[0],
+            closed=closed, force=query.get("refresh") == ["1"]))
 
     def _get_usage_by_account(self):
         if not self._authorized():
@@ -23464,70 +25540,34 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "no such key", "invalid_request_error")
 
     def _dashboard(self):
+        encoding = _dashboard_encoding(",".join(self.headers.get_all("Accept-Encoding", [])))
+        if encoding is None:
+            self.send_response(406)
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         try:
-            with open(DASHBOARD_HTML, "rb") as fh:
-                body = fh.read()
+            language = wb_settings.ui_language(ACCOUNTS_DIR)
+            body, etag = _dashboard_representation(language, encoding)
         except Exception as exc:
             return self._error(500, f"dashboard.html unavailable: {exc}")
-        # The static file carries a placeholder; replace it with the instance
-        # default so the first paint already uses the right language.
-        language = wb_settings.ui_language(ACCOUNTS_DIR)
-        body = body.replace(
-            b'data-ui-language="__WB_UI_LANGUAGE__"',
-            ('data-ui-language="%s"' % language).encode("utf-8"),
-        )
-        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
-        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
-        # 省下整页（约 470KB）的重复下载，手机 / Tailscale 远程访问体感最明显。
-        #
-        # 校验符必须覆盖**所有**影响响应体的输入，不只是文件本身：body 还取决于
-        # 上面注入的 ui_language——用户改一次界面语言，文件没动、body 却变了；
-        # 若 tag 只看文件，客户端带旧 tag 回来会拿到 304 + 旧语言的页面。所以 tag
-        # 由 (文件 mtime_ns, size, language) 三者派生：前两个代表文件字节（本文件
-        # 只在应用更新时被整体替换、从不原地修改），第三个就是本次实际注入的值，
-        # 三者组合变化 ⇔ 响应字节变化。mtime 用纳秒精度，同一秒内的两次替换也能
-        # 得到不同 tag。
-        etag = None
-        try:
-            st = os.stat(DASHBOARD_HTML)
-            # 强校验符（不带 W/ 前缀）：响应是「文件字节 + 本次语言」的精确副本，
-            # tag 变 ⇔ 字节变。
-            etag = '"%x-%x-%s"' % (st.st_mtime_ns, st.st_size, language)
-        except Exception:
-            # stat 取不到（或时间戳无法表示）不是致命错误：退化为一律按普通
-            # 200 处理，只是这一次没有条件请求支持，绝不让面板页本身打不开。
-            etag = None
-        # 只认 If-None-Match，不发送、也不理会 If-Modified-Since。Last-Modified
-        # 只能描述文件的 mtime，而响应体还取决于语言：日期无法表达这个输入，
-        # 一旦发布出去，偏好日期的客户端就会拿它校验，语言一变就拿到过期的
-        # 304。ETag 覆盖全部输入、单靠它就足够完备，所以干脆不提供日期——
-        # 不发布它，客户端就没有用它的理由（RFC 7232 §2.2 里 Last-Modified 只是
-        # SHOULD，响应体并非单一文件、没有可一致表达的修改日期，只发 ETag 完备）。
-        if etag is not None:
-            inm = self.headers.get("If-None-Match")
-            if inm is not None and _if_none_match_hit(inm, etag):
-                # 304 不带 body：浏览器手里已有一份，一个字节都不用再传。也不带
-                # Content-Length：304 按 RFC 7230 §3.3.3 在空行处结束，再报全量
-                # 长度反而会诱使客户端 / 代理等待一个永远不会来的 body。校验符和
-                # Cache-Control 必须原样重发（RFC 7232 §4.1），否则缓存会丢掉状态。
-                self.send_response(304)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("X-Robots-Tag", "noindex, nofollow")
-                self.send_header("ETag", etag)
-                self.end_headers()
-                return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Robots-Tag", "noindex, nofollow")
-        # no-cache 而不是 no-store：允许存储，但每次使用前必须回源校验；配合
-        # 上面的校验符，校验命中的代价是一次 304 而不是整页约 470KB。不加
-        # max-age：没有它浏览器每次打开都会校验，应用更新后新版页面立即生效。
+        # Dates cannot describe a language change, so only ETags are used.
+        not_modified = _if_none_match_hit(self.headers.get("If-None-Match", ""), etag)
+        self.send_response(304 if not_modified else 200)
         self.send_header("Cache-Control", "no-cache")
-        if etag is not None:
-            self.send_header("ETag", etag)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("ETag", etag)
+        if not not_modified:
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if encoding == "gzip":
+                self.send_header("Content-Encoding", "gzip")
         self.end_headers()
-        self.wfile.write(body)
+        if not not_modified:
+            self.wfile.write(body)
+
     def _read_chunked_body(self, max_bytes=MAX_PAYLOAD_BYTES):
         """Decode a Transfer-Encoding: chunked body into bytes.
 
@@ -23611,6 +25651,40 @@ class Handler(BaseHTTPRequestHandler):
             # which is the most natural shape for a hand-written file.
             return data
         return {}
+    def _read_raw_body(self, max_bytes):
+        """Read a request body as bytes, without JSON decoding.
+
+        Audio uploads are multipart and are not JSON. This keeps the existing
+        JSON reader untouched while applying the same Content-Length/chunked
+        limits and ``_body_consumed`` marker.
+        """
+        if getattr(self, "_body_consumed", False):
+            return b""
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        try:
+            if "chunked" in transfer_encoding:
+                return self._read_chunked_body(max_bytes=max_bytes)
+            length = int(self.headers.get("Content-Length") or 0)
+        except (BodyTooLarge, BadJSON):
+            raise
+        except Exception:
+            raise BadJSON()
+        if length > max_bytes:
+            raise BodyTooLarge(length)
+        if length < 0:
+            raise BadJSON()
+        raw = b""
+        try:
+            if length:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise BadJSON()
+            self._body_consumed = True
+            return raw
+        except (BodyTooLarge, BadJSON):
+            raise
+        except Exception:
+            raise BadJSON()
     def _payload_or_error(self, allow_list=False):
         """Read the body, replying with the right error and returning None."""
         configured_mb = wb_settings.max_payload_mb(ACCOUNTS_DIR)
@@ -23687,6 +25761,265 @@ class Handler(BaseHTTPRequestHandler):
         # 塞一个假模型名会污染按模型的错误率统计。这里只写一行带 tag 的运行日志。
         log("media error: HTTP %d %s" % (status, message), tag="media")
         return self._error(status, message, err_type)
+
+    def _pick_audio_account(self, realm, model_id, excluded):
+        """Pick a text-pool account for TTS or ASR.
+
+        Audio is a text-pool capability: media accounts must not receive it
+        unless pool separation is disabled, and the regular account guards,
+        API-key whitelist and pinned-account rules all still apply.
+        """
+        apply_daily_guards()
+        apply_reserve_credits()
+        hold = restriction_hold_remaining(realm)
+        if hold > 0:
+            raise wb_audio.AudioError(
+                429, "restriction_hold",
+                "upstream account restriction in effect; retry in %d seconds"
+                % (int(hold) + 1), "rate_limit_error")
+        allowed = self._key_allowed_accounts()
+        texts, _ = _ensure_pools()
+        if texts is None:
+            raise wb_audio.AudioError(
+                503, "pool_unavailable", "account pool is not ready",
+                "server_error")
+        pinned = pinned_account()
+        if pinned is not None:
+            try:
+                texts.require(pinned)
+            except wb_pool_scope.ScopeViolation as exc:
+                raise wb_audio.AudioError(403, "pool_boundary", str(exc),
+                                          "permission_error")
+            except wb_pool_text.PoolBoundaryBlocked as exc:
+                raise wb_audio.AudioError(503, "pool_boundary", str(exc),
+                                          "server_error")
+            if allowed is not None and pinned.uid not in allowed:
+                raise wb_audio.AudioError(
+                    403, "account_not_allowed",
+                    "the pinned account is not allowed by this API key",
+                    "permission_error")
+            if pinned.realm != realm:
+                raise wb_audio.AudioError(
+                    409, "realm_mismatch",
+                    "the pinned account belongs to a different realm",
+                    "invalid_request_error")
+            if not pinned.ready(model=model_id):
+                raise wb_audio.AudioError(
+                    503, "account_unavailable",
+                    "the pinned account is unavailable: %s"
+                    % pinned.unavailable_reason(model=model_id),
+                    "server_error")
+            return pinned
+        account = texts.pick(realm=realm, exclude=excluded, model=model_id,
+                             allowed=allowed)
+        if account is None:
+            raise wb_audio.AudioError(
+                503, "no_usable_account",
+                "no usable account for audio; " + texts.empty_detail(realm)
+                + pool_unavailable_detail(realm, model_id, allowed),
+                "server_error")
+        return account
+
+    def _handle_audio_post(self, path, payload):
+        """Serve OpenAI-compatible TTS and ASR through a WorkBuddy account."""
+        is_tts = path.endswith("/speech")
+        default_realm = "intl" if CURRENT_REALM in wb_channels.API_CATALOG_REALMS else CURRENT_REALM
+        realm = self._request_realm() or default_realm
+        excluded = set()
+        refreshed = set()
+        tried = 0
+        max_tries = 3
+        if is_tts:
+            try:
+                body, fmt = wb_audio.normalize_tts_request(payload)
+            except wb_audio.AudioError as exc:
+                return self._audio_error(exc)
+            model_id = wb_audio.TTS_DEFAULT_MODEL
+        else:
+            audio = payload.get("audio") or b""
+            fmt = payload.get("response_format", "json")
+            model_id = "hunyuan-asr"
+            filename = _as_text(payload.get("filename")) or "audio.wav"
+            mime = _as_text(payload.get("mime")) or "audio/wav"
+            upstream_body, upstream_type = wb_audio.build_asr_multipart(
+                audio, filename=filename, mime=mime)
+        started = time.time()
+        while tried < max_tries:
+            try:
+                account = self._pick_audio_account(realm, model_id, excluded)
+            except wb_audio.AudioError as exc:
+                return self._audio_error(exc)
+            slot_ok = account_slot_acquire(account)
+            if not slot_ok:
+                excluded.add(account.uid)
+                tried += 1
+                continue
+            upstream = None
+            try:
+                if is_tts:
+                    url = account.chat_base_url() + wb_audio.TTS_PATH
+                    headers = wb_audio.tts_headers(account)
+                    data = json.dumps(body).encode("utf-8")
+                else:
+                    url = account.chat_base_url() + wb_audio.ASR_PATH
+                    headers = account.headers("chat")
+                    headers["Content-Type"] = upstream_type
+                    headers["Accept"] = "application/json"
+                    data = upstream_body
+                req = urllib.request.Request(url, data=data, method="POST",
+                                             headers=headers)
+                req.wb_exact_headers = list(headers.items())
+                upstream = wb_accounts.urlopen(req, timeout=120,
+                                               proxy=account.proxy)
+                if is_tts:
+                    pcm = wb_audio.collect_tts_pcm(upstream)
+                    response, content_type = wb_audio.build_tts_response(pcm, fmt)
+                else:
+                    raw = upstream.read()
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "replace"))
+                    except Exception:
+                        raise wb_audio.AudioError(
+                            502, "invalid_asr_response",
+                            "ASR upstream returned invalid JSON",
+                            "server_error")
+                    text = wb_audio.parse_asr_response(obj)
+                account.note_success(model=model_id)
+                record_usage(model_id, {"credit": 0}, stream=False,
+                             elapsed_ms=(time.time() - started) * 1000.0,
+                             account=account.uid, outcome="completed",
+                             key=self._key_id(), realm=realm,
+                             kind="tts" if is_tts else "asr")
+                if is_tts:
+                    return self._send_bytes(response, content_type)
+                if fmt == "text":
+                    return self._send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8")
+                return self._json(200, {"text": text})
+            except urllib.error.HTTPError as exc:
+                detail = read_http_error(exc, 600).decode("utf-8", "replace")
+                code = upstream_error_code(detail)
+                if exc.code == 403 and restriction_is_account_level(detail):
+                    account.note_restricted(detail=detail)
+                    _persist_restriction(account)
+                    note_account_restriction(realm, account.uid)
+                    record_error(model_id, 403, detail,
+                                 elapsed_ms=(time.time() - started) * 1000.0,
+                                 account=account.uid, realm=realm,
+                                 key=self._key_id(),
+                                 kind="tts" if is_tts else "asr")
+                    return self._audio_error(wb_audio.AudioError(
+                        403, "account_restricted", detail,
+                        "permission_error"))
+                if exc.code == 401 and account.uid not in refreshed:
+                    refreshed.add(account.uid)
+                    try:
+                        refresh_ok = account.refresh()
+                    except Exception:
+                        refresh_ok = False
+                    if refresh_ok:
+                        continue
+                    account.note_error("audio HTTP 401", cooldown=60,
+                                       model=model_id, detail=detail)
+                    excluded.add(account.uid)
+                    tried += 1
+                    continue
+                request_scoped = wb_audio.is_request_error(code, detail)
+                if exc.code == 413 or str(code) == "15052":
+                    return self._audio_error(wb_audio.AudioError(
+                        413, "audio_too_large", detail,
+                        "invalid_request_error"))
+                if request_scoped or exc.code in (400, 404):
+                    status = 400 if request_scoped else exc.code
+                    return self._audio_error(wb_audio.AudioError(
+                        status, code or "audio_request_error", detail,
+                        "invalid_request_error"))
+                if exc.code in (402, 429) or exc.code >= 500:
+                    account.note_error("audio HTTP %d" % exc.code,
+                                       cooldown=60, model=model_id,
+                                       detail=detail)
+                    excluded.add(account.uid)
+                    tried += 1
+                    continue
+                return self._audio_error(wb_audio.AudioError(
+                    exc.code, code or "audio_upstream_error", detail,
+                    "server_error"))
+            except wb_audio.AudioError as exc:
+                if exc.status in (400, 413, 429):
+                    return self._audio_error(exc)
+                account.note_error(exc.message[:160], cooldown=60,
+                                   model=model_id, detail=exc.detail)
+                excluded.add(account.uid)
+                tried += 1
+                continue
+            except Exception as exc:
+                if wb_accounts.is_tls_verify_error(exc):
+                    return self._audio_error(wb_audio.AudioError(
+                        502, "tls_verify_failed",
+                        wb_accounts.tls_verify_hint(exc), "server_error"))
+                account.note_error(str(exc)[:160], cooldown=60,
+                                   model=model_id)
+                excluded.add(account.uid)
+                tried += 1
+                continue
+            finally:
+                account_slot_release(account)
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+        return self._audio_error(wb_audio.AudioError(
+            502, "audio_upstream_failed",
+            "audio request failed on every account", "server_error"))
+
+    def _audio_error(self, exc):
+        """Translate an AudioError without losing its protocol code."""
+        self._handle_expect_continue()
+        self._discard_body()
+        return self._json(exc.status, exc.payload())
+
+    def _audio_payload_or_error(self, path):
+        """Read and validate the audio body for TTS or ASR."""
+        if path.endswith("/transcriptions"):
+            try:
+                raw = self._read_raw_body(wb_audio.ASR_REQUEST_MAX_BYTES)
+            except BodyTooLarge as exc:
+                self._reject_body_after_reply = True
+                self._error(413, "audio too large (%d bytes > %d limit)"
+                            % (exc.length, wb_audio.ASR_REQUEST_MAX_BYTES),
+                            "invalid_request_error")
+                self._drain_rejected_body(exc.length)
+                self.close_connection = True
+                return None
+            except BadJSON:
+                self._error(400, "invalid audio body", "invalid_request_error")
+                return None
+            try:
+                audio, response_format = wb_audio.parse_asr_multipart(
+                    raw, self.headers.get("Content-Type") or "")
+            except wb_audio.AudioError as exc:
+                self._audio_error(exc)
+                return None
+            if len(audio) > wb_audio.ASR_MAX_BYTES:
+                self._audio_error(wb_audio.AudioError(
+                    413, "audio_too_large",
+                    "audio exceeds the 3 MB upstream limit",
+                    "invalid_request_error"))
+                return None
+            return {"audio": audio, "response_format": response_format}
+        try:
+            return self._read_payload(max_bytes=MAX_PAYLOAD_BYTES, allow_list=False)
+        except BodyTooLarge as exc:
+            self._reject_body_after_reply = True
+            self._error(413, "payload too large (%d bytes > %d limit)"
+                        % (exc.length, MAX_PAYLOAD_BYTES),
+                        "invalid_request_error")
+            self._drain_rejected_body(exc.length)
+            self.close_connection = True
+            return None
+        except BadJSON:
+            self._error(400, "invalid JSON body", "invalid_request_error")
+            return None
 
     def _media_config(self):
         return wb_settings.media_config(ACCOUNTS_DIR)
@@ -24379,836 +26712,22 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_settings_save(self):
-        """Persist panel-managed settings from the web settings tab."""
+        """Commit the panel submission before applying runtime effects."""
         payload = self._payload_or_error()
         if payload is None:
             return
-        reply = {}
-        if "api_keys" in payload:
-            raw = payload.get("api_keys")
-            if not isinstance(raw, list):
-                return self._error(400, "api_keys must be a list", "invalid_request_error")
-            # The panel only ever shows a masked key, so a blank value means
-            # "keep what is stored" for that row rather than "clear it".
-            existing = {entry.get("id"): entry for entry in configured_keys()}
-            # A submission that carries an explicit delete list is an upsert:
-            # only the ids it names are retired. That is what stops a stale or
-            # incomplete list (a second tab, a save racing the post-save
-            # reload) from wiping a key the user never removed. An older panel
-            # sends no such field and keeps the replace-by-omission contract.
-            delete_ids = payload.get("deleted_api_key_ids")
-            upsert = isinstance(delete_ids, list)
-            cleaned = []
-            for item in raw:
-                if not isinstance(item, dict):
-                    return self._error(400, "each api key must be an object",
-                                       "invalid_request_error")
-                entry_id = str(item.get("id") or "").strip()
-                stored = existing.get(entry_id) or {}
-                value = str(item.get("key") or "").strip()
-                if not value and entry_id and entry_id in existing:
-                    value = existing[entry_id].get("key") or ""
-                # A new row keeps an empty id here; wb_settings mints a random
-                # one on write. Deriving it from the row's position reused ids
-                # of rows deleted earlier, and two rows sharing an id made
-                # /settings/reveal answer with the wrong key.
-                if value and len(value) < 4:
-                    return self._error(400, "api key must be at least 4 characters",
-                                       "invalid_request_error")
-                if not value:
-                    return self._error(400, "a key entry is empty - fill it in or remove the row",
-                                       "invalid_request_error")
-                # A field the submission omits keeps whatever is stored, the
-                # same rule `models` already follows: an older or partial
-                # client must not silently clear a key's exit binding, its
-                # name, or its disabled state.
-                if "realm" in item:
-                    realm = str(item.get("realm") or "").strip().lower()
-                else:
-                    realm = str(stored.get("realm") or "").strip().lower()
-                if realm not in wb_settings.REALMS:
-                    return self._error(400, "realm must be intl, cn, codearts or empty",
-                                       "invalid_request_error")
-                if realm == "codearts" and not _realm_selectable("codearts"):
-                    return self._error(
-                        400, "codearts realm is not configured; enable it in settings first",
-                        "invalid_request_error")
-                # An older cached panel does not know this field at all, so a
-                # row that omits it keeps whatever is stored instead of
-                # silently dropping the restriction.
-                if "models" in item:
-                    models = item.get("models")
-                else:
-                    models = stored.get("models")
-                if "name" in item:
-                    name = str(item.get("name") or "").strip()
-                else:
-                    name = str(stored.get("name") or "").strip()
-                if "enabled" in item:
-                    enabled = item.get("enabled", True) is not False
-                else:
-                    enabled = stored.get("enabled", True) is not False
-                # 账号白名单与并发上限：此前**完全没被转发** —— 重建的 dict 里
-                # 没有这两个键，set_api_keys 归一时读到 None，用户每次保存都被
-                # 静默清空（面板显示已选、落盘却是 []）。
-                # 与上面 realm/models/name 同一规则：补丁没提到就沿用已存值。
-                if "accounts" in item:
-                    accounts = item.get("accounts")
-                else:
-                    accounts = stored.get("accounts")
-                if "concurrency_limit" in item:
-                    concurrency_limit = item.get("concurrency_limit")
-                else:
-                    concurrency_limit = stored.get("concurrency_limit")
-                # 日 token 限量（单位 M）。同一规则：请求体没带就沿用已存值，
-                # 否则老面板一保存就把用户的日限量清成 0（#592 同款坑）。
-                if "daily_token_limit" in item:
-                    daily_token_limit = item.get("daily_token_limit")
-                else:
-                    daily_token_limit = stored.get("daily_token_limit")
-                try:
-                    daily_token_limit = max(0, int(daily_token_limit or 0))
-                except (TypeError, ValueError):
-                    daily_token_limit = 0
-                created_at = item.get("created_at") or (stored.get("created_at") if entry_id in existing else None) or wb_time.strftime("%Y/%m/%d %H:%M")
-                cleaned.append({
-                    "id": entry_id,
-                    "name": name,
-                    "key": value,
-                    "realm": realm,
-                    "models": models,
-                    "accounts": accounts,
-                    "concurrency_limit": concurrency_limit,
-                    "daily_token_limit": daily_token_limit,
-                    "enabled": enabled,
-                    "created_at": created_at,
-                })
-            wb_settings.set_api_keys(
-                ACCOUNTS_DIR, cleaned,
-                delete_ids=(delete_ids if upsert else None),
-            )
-            reply["api_keys_saved"] = len(cleaned)
-        if "auth_disabled" in payload:
-            wb_settings.set_auth_disabled(ACCOUNTS_DIR, payload.get("auth_disabled"))
-            reply["auth_disabled"] = bool(payload.get("auth_disabled"))
-
-        # The four guards can arrive grouped under "limits" (the panel's own
-        # shape) or as the flat top-level keys older clients still send, which
-        # are read as the global default. Both land in the same grouped store,
-        # so there is one source of truth no matter who writes it.
-        limits_payload = payload.get("limits")
-        if limits_payload is not None and not isinstance(limits_payload, dict):
-            return self._error(400, "limits must be an object",
-                               "invalid_request_error")
-        touched = set()
-        for key in wb_settings.LIMIT_KEYS:
-            grouped = (limits_payload or {}).get(key)
-            if isinstance(grouped, dict):
-                scopes = {scope: grouped[scope]
-                          for scope in wb_settings.LIMIT_SCOPES
-                          if scope in grouped}
-            elif key in payload:
-                scopes = {"global": payload.get(key)}
-            else:
-                continue
-            for scope, raw in scopes.items():
-                if scope == "global":
-                    if isinstance(raw, bool) or raw is None:
-                        return self._error(400, "%s must be a whole number" % key,
-                                           "invalid_request_error")
-                    try:
-                        number = int(raw)
-                    except (TypeError, ValueError):
-                        return self._error(400, "%s must be a whole number" % key,
-                                           "invalid_request_error")
-                    if number < 0:
-                        return self._error(400, "%s cannot be negative" % key,
-                                           "invalid_request_error")
-                else:
-                    # Blank clears the override back to "inherit the global".
-                    if raw is None or raw == "":
-                        number = None
-                    else:
-                        if isinstance(raw, bool):
-                            return self._error(
-                                400, "%s must be a whole number" % key,
-                                "invalid_request_error")
-                        try:
-                            number = int(raw)
-                        except (TypeError, ValueError):
-                            return self._error(
-                                400, "%s must be a whole number" % key,
-                                "invalid_request_error")
-                        if number < 0:
-                            return self._error(
-                                400, "%s cannot be negative" % key,
-                                "invalid_request_error")
-                wb_settings.set_limit(ACCOUNTS_DIR, key, scope, number)
-                touched.add(key)
-            reply[key] = wb_settings.limit_value(ACCOUNTS_DIR, key)
-        if limits_payload is not None:
-            reply["limits"] = wb_settings.limits_snapshot(ACCOUNTS_DIR)
-        if touched:
-            if "reserve_credits" in touched:
-                apply_reserve_credits(refresh=True)
-            if any(k in touched for k in ("daily_token_limit", "daily_credit_limit",
-                                          "model_daily_token_limit")):
-                # One pass refreshes all three: a limit edit is rare, and the
-                # guards publish from the same fold anyway.
-                apply_daily_guards(refresh=True)
-            if "expiring_window_days" in touched and POOL:
-                POOL.apply_expiring_window()
-
-        if "pricing_enabled" in payload:
-            raw = payload.get("pricing_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "pricing_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_pricing_enabled(ACCOUNTS_DIR, raw)
-            reply["pricing_enabled"] = raw
-            if PRICING:
-                PRICING.wake()
-        if "pricing_refresh_minutes" in payload or "pricing_refresh_hours" in payload:
-            # The interval is in minutes. The old field name is still accepted
-            # (x60) so a panel page cached from the previous build cannot set
-            # the wrong unit; it is answered under the new name.
-            field = "pricing_refresh_minutes" \
-                if "pricing_refresh_minutes" in payload else "pricing_refresh_hours"
-            raw = payload.get(field)
-            if isinstance(raw, bool) or raw is None:
-                return self._error(400, "%s must be a number" % field,
-                                   "invalid_request_error")
+        with _panel_settings_lock:
             try:
-                minutes = float(raw)
-            except (TypeError, ValueError):
-                return self._error(400, "%s must be a number" % field,
-                                   "invalid_request_error")
-            if field == "pricing_refresh_hours":
-                minutes *= 60.0
-            if minutes < 0:
-                return self._error(400, "pricing_refresh_minutes cannot be negative",
-                                   "invalid_request_error")
-            stored = wb_settings.set_pricing_refresh_minutes(ACCOUNTS_DIR, minutes)
-            if PRICING:
-                # A running wait picks the new interval up on the spot.
-                PRICING.set_interval(stored)
-            reply["pricing_refresh_minutes"] = stored
-        if "credits_refresh_hours" in payload:
-            # How stale a credit balance may get before the background refresher
-            # updates it. Zero turns the refresher off.
-            raw = payload.get("credits_refresh_hours")
-            if isinstance(raw, bool) or raw is None:
-                return self._error(400, "credits_refresh_hours must be a number",
-                                   "invalid_request_error")
-            try:
-                hours = float(raw)
-            except (TypeError, ValueError):
-                return self._error(400, "credits_refresh_hours must be a number",
-                                   "invalid_request_error")
-            if hours < 0:
-                return self._error(400, "credits_refresh_hours cannot be negative",
-                                   "invalid_request_error")
-            reply["credits_refresh_hours"] = \
-                wb_settings.set_credits_refresh_hours(ACCOUNTS_DIR, hours)
-            if CREDITS_REFRESHER:
-                CREDITS_REFRESHER.wake()
-        if "section_max_height" in payload:
-            # Panel window height cap in pixels; 0 turns the cap off. bool is an
-            # int subclass and must be rejected explicitly - true would
-            # otherwise store 1 and shrink every window to a sliver.
-            raw = payload.get("section_max_height")
-            if isinstance(raw, bool) or raw is None:
-                return self._error(400, "section_max_height must be a whole number",
-                                   "invalid_request_error")
-            try:
-                number = int(raw)
-            except (TypeError, ValueError, OverflowError):
-                # OverflowError: a JSON payload may carry Infinity (1e400),
-                # which int() refuses - answer 400, not a 500.
-                return self._error(400, "section_max_height must be a whole number",
-                                   "invalid_request_error")
-            # A fractional count is refused rather than truncated: int(-0.5) is
-            # 0, which would slip past the negative check and silently turn the
-            # cap off.
-            if float(raw) != number:
-                return self._error(400, "section_max_height must be a whole number",
-                                   "invalid_request_error")
-            if number < 0:
-                return self._error(400, "section_max_height cannot be negative",
-                                   "invalid_request_error")
-            reply["section_max_height"] = \
-                wb_settings.set_section_max_height(ACCOUNTS_DIR, number)
-        if "schedule" in payload:
-            raw = payload.get("schedule")
-            if not isinstance(raw, dict):
-                return self._error(400, "schedule must be an object",
-                                   "invalid_request_error")
-            if "daily_chat" in raw:
-                try:
-                    wb_settings.set_daily_chat_times(ACCOUNTS_DIR,
-                                                     raw.get("daily_chat"))
-                except ValueError as exc:
-                    return self._error(400, str(exc), "invalid_request_error")
-            hours_patch = {k: v for k, v in raw.items() if k != "daily_chat"}
-            if hours_patch:
-                try:
-                    wb_settings.set_schedule_hours(ACCOUNTS_DIR, hours_patch)
-                except ValueError as exc:
-                    return self._error(400, str(exc), "invalid_request_error")
-            reply["schedule"] = dict(
-                wb_settings.schedule_hours(ACCOUNTS_DIR),
-                daily_chat=wb_settings.daily_chat_times(ACCOUNTS_DIR))
-        if "ui_language" in payload:
-            # Instance-wide default language. The dashboard overrides this per
-            # browser with localStorage; this value is the fallback when no
-            # browser-local preference exists.
-            raw = payload.get("ui_language")
-            if not isinstance(raw, str) or raw not in ("zh", "zh-Hant", "en"):
-                return self._error(400, "ui_language must be zh, zh-Hant or en",
-                                   "invalid_request_error")
-            reply["ui_language"] = wb_settings.set_ui_language(ACCOUNTS_DIR, raw)
-        if "pricing_variant_inherit" in payload:
-            # Strictly a JSON boolean, like the other switches: "false" as a
-            # string would be truthy and silently keep the feature on.
-            raw = payload.get("pricing_variant_inherit")
-            if not isinstance(raw, bool):
-                return self._error(400, "pricing_variant_inherit must be true or false",
-                                   "invalid_request_error")
-            previous = wb_settings.pricing_variant_inherit(ACCOUNTS_DIR)
-            wb_settings.set_pricing_variant_inherit(ACCOUNTS_DIR, raw)
-            reply["pricing_variant_inherit"] = raw
-            if PRICING and previous != raw:
-                # The switch only takes effect on the next fetch - a refresh
-                # drops (off) or adds (on) the suffix-inherited assignments -
-                # so kick one off rather than waiting out the interval.
-                threading.Thread(target=PRICING.run_once, daemon=True,
-                                 name="price-refresh-inherit").start()
-                reply["pricing_refresh_started"] = True
-        if "enable_anthropic_messages" in payload:
-            raw = payload.get("enable_anthropic_messages")
-            if not isinstance(raw, bool):
-                return self._error(400, "enable_anthropic_messages must be true or false", "invalid_request_error")
-            wb_settings.set_enable_anthropic_messages(ACCOUNTS_DIR, raw)
-            reply["enable_anthropic_messages"] = raw
-        if "model_aliases" in payload:
-            try:
-                cleaned = wb_settings.set_model_aliases(
-                    ACCOUNTS_DIR, payload.get("model_aliases"))
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["model_aliases"] = cleaned
-        if "model_aliases_enabled" in payload:
-            raw = payload.get("model_aliases_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "model_aliases_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_model_aliases_enabled(ACCOUNTS_DIR, raw)
-            reply["model_aliases_enabled"] = raw
-        if "filter_models_by_key" in payload:
-            raw = payload.get("filter_models_by_key")
-            if not isinstance(raw, bool):
-                return self._error(400, "filter_models_by_key must be true or false", "invalid_request_error")
-            wb_settings.set_filter_models_by_key(ACCOUNTS_DIR, raw)
-            reply["filter_models_by_key"] = raw
-        if "reasoning_effort_map" in payload:
-            raw = payload.get("reasoning_effort_map")
-            if not isinstance(raw, bool):
-                return self._error(400, "reasoning_effort_map must be true or false", "invalid_request_error")
-            wb_settings.set_reasoning_effort_map(ACCOUNTS_DIR, raw)
-            reply["reasoning_effort_map"] = raw
-        if "models_only_available" in payload:
-            raw = payload.get("models_only_available")
-            if not isinstance(raw, bool):
-                return self._error(400, "models_only_available must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_models_only_available(ACCOUNTS_DIR, raw)
-            reply["models_only_available"] = raw
-        if "identity" in payload:
-            raw = payload.get("identity")
-            if not isinstance(raw, dict):
-                return self._error(400, "identity must be an object",
-                                   "invalid_request_error")
-            if "private_data" in raw:
-                try:
-                    value = wb_settings.set_identity_private_data(
-                        ACCOUNTS_DIR, raw.get("private_data"))
-                except ValueError as exc:
-                    return self._error(400, str(exc), "invalid_request_error")
-                reply["identity_private_data"] = value
-        if "identity_versions" in payload:
-            password = payload.get("panel_password") or ""
-            try:
-                valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, password)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying password: %s" % exc)
-                return self._error(500, str(exc), "server_error")
-            if not valid:
-                return self._error(401, "invalid panel password",
-                                   "invalid_request_error")
-            raw = payload.get("identity_versions")
-            if not isinstance(raw, dict):
-                return self._error(400, "identity_versions must be an object",
-                                   "invalid_request_error")
-            try:
-                stored = wb_settings.set_identity_versions(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_identity.configure_versions(stored)
-            reply["identity_versions"] = stored
-        if "auto_switch_product" in payload:
-            # Strictly a JSON boolean: a string like "false" would be truthy and
-            # silently switch the feature on, which is the one thing an operator
-            # turning it off must not get.
-            raw = payload.get("auto_switch_product")
-            if not isinstance(raw, bool):
-                return self._error(400, "auto_switch_product must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_auto_switch_product(ACCOUNTS_DIR, raw)
-            reply["auto_switch_product"] = raw
-        if "auto_switch_products" in payload:
-            # 允许自动切换落在哪些身份上：必须是已知 product id 的列表。
-            raw = payload.get("auto_switch_products")
-            if not isinstance(raw, list) or any(not isinstance(p, str) for p in raw):
-                return self._error(
-                    400, "auto_switch_products must be a list of product ids",
-                    "invalid_request_error")
-            try:
-                clean = wb_settings.set_auto_switch_products(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["auto_switch_products"] = clean
-        if "daily_activity" in payload:
-            # Strictly a JSON boolean, like the other switches: a string "false"
-            # must not be read as "on" (or the other way round).
-            raw = payload.get("daily_activity")
-            if not isinstance(raw, bool):
-                return self._error(400, "daily_activity must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_daily_activity_enabled(ACCOUNTS_DIR, raw)
-            reply["daily_activity"] = raw
-        if "daily_chat_web" in payload:
-            raw = payload.get("daily_chat_web")
-            if not isinstance(raw, bool):
-                return self._error(400, "daily_chat_web must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_daily_chat_web(ACCOUNTS_DIR, raw)
-            reply["daily_chat_web"] = raw
-        if "daily_chat_web_timeout" in payload:
-            # Whole seconds only, and bounded: the retry doubles this, so a
-            # stray extra digit would park the scheduler on one account for
-            # hours. wb_settings owns both checks and the message.
-            raw = payload.get("daily_chat_web_timeout")
-            try:
-                wb_settings.set_daily_chat_web_timeout(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["daily_chat_web_timeout"] = raw
-        if "daily_chat_web_retry_backoff" in payload:
-            # Whole seconds, 0 = off. Only rounds that never reached the turn
-            # sleep, and each wait is capped, so a stray extra digit costs
-            # seconds rather than hours - wb_settings owns both checks.
-            raw = payload.get("daily_chat_web_retry_backoff")
-            try:
-                wb_settings.set_daily_chat_web_retry_backoff(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["daily_chat_web_retry_backoff"] = raw
-        if "daily_chat_web_random_prompt" in payload:
-            raw = payload.get("daily_chat_web_random_prompt")
-            if not isinstance(raw, bool):
-                return self._error(400, "daily_chat_web_random_prompt must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_daily_chat_web_random_prompt(ACCOUNTS_DIR, raw)
-            reply["daily_chat_web_random_prompt"] = raw
-        if "daily_chat_web_prompts" in payload:
-            raw = payload.get("daily_chat_web_prompts")
-            if not isinstance(raw, (list, tuple, str)):
-                return self._error(
-                    400, "daily_chat_web_prompts must be a list or newline string",
-                    "invalid_request_error")
-            reply["daily_chat_web_prompts"] = \
-                wb_settings.set_daily_chat_web_prompts(ACCOUNTS_DIR, raw)
-        if "daily_chat_web_concurrency" in payload:
-            raw = payload.get("daily_chat_web_concurrency")
-            try:
-                wb_settings.set_daily_chat_web_concurrency(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["daily_chat_web_concurrency"] = raw
-        if "daily_chat_models" in payload:
-            # Ordered candidate list: first entry runs first, the rest are the
-            # fallback combination. An empty list means "automatic". Every id
-            # has to look like a model id - a stray value here would be sent
-            # upstream on every daily run.
-            raw = payload.get("daily_chat_models")
-            if isinstance(raw, str):
-                raw = [part for part in re.split(r"[,\n]", raw) if part.strip()]
-            if not isinstance(raw, (list, tuple)):
-                return self._error(
-                    400, "daily_chat_models must be a list or comma string",
-                    "invalid_request_error")
-            for item in raw:
-                if not isinstance(item, str) or len(item) > 64 or \
-                        (item and not re.match(r"^[A-Za-z0-9._:-]+$", item)):
-                    return self._error(
-                        400, "daily_chat_models entries must be model ids",
-                        "invalid_request_error")
-            if len(raw) > wb_settings.DAILY_CHAT_MODELS_MAX:
-                return self._error(
-                    400, "daily_chat_models cannot hold more than %d models"
-                         % wb_settings.DAILY_CHAT_MODELS_MAX,
-                    "invalid_request_error")
-            reply["daily_chat_models"] = \
-                wb_settings.set_daily_chat_models(ACCOUNTS_DIR, raw)
-        if "daily_chat_prefer_flash" in payload:
-            raw = payload.get("daily_chat_prefer_flash")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "daily_chat_prefer_flash must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_daily_chat_prefer_flash(ACCOUNTS_DIR, raw)
-            reply["daily_chat_prefer_flash"] = raw
-        if "daily_chat_budget" in payload:
-            # Whole seconds, 0 = no budget. This is the only time bound of the
-            # whole web activity, so wb_settings owns the range check and the
-            # message; a stray extra digit would park the scheduler.
-            raw = payload.get("daily_chat_budget")
-            try:
-                wb_settings.set_daily_chat_budget(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["daily_chat_budget"] = raw
-        if "daily_chat_startup_catchup" in payload:
-            raw = payload.get("daily_chat_startup_catchup")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "daily_chat_startup_catchup must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_daily_chat_startup_catchup(ACCOUNTS_DIR, raw)
-            reply["daily_chat_startup_catchup"] = raw
-        if "daily_chat_web_fallback_activity" in payload:
-            raw = payload.get("daily_chat_web_fallback_activity")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "daily_chat_web_fallback_activity must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_daily_chat_web_fallback_activity(ACCOUNTS_DIR, raw)
-            reply["daily_chat_web_fallback_activity"] = raw
-        if "local_web_tools" in payload:
-            raw = payload.get("local_web_tools")
-            if not isinstance(raw, bool):
-                return self._error(400, "local_web_tools must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_local_web_tools(ACCOUNTS_DIR, raw)
-            reply["local_web_tools"] = raw
-        if "remaining_priority_enabled" in payload:
-            raw = payload.get("remaining_priority_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "remaining_priority_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_remaining_priority_enabled(ACCOUNTS_DIR, raw)
-            reply["remaining_priority_enabled"] = raw
-        if "egress_backoff_enabled" in payload:
-            # 出口级瞬时失败退避（issue #271）：与 remaining_priority_enabled
-            # 同一形状——严格 JSON 布尔，字符串 "false" 会是真值。
-            raw = payload.get("egress_backoff_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "egress_backoff_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_egress_backoff_enabled(ACCOUNTS_DIR, raw)
-            reply["egress_backoff_enabled"] = raw
-            if not raw and POOL is not None:
-                # 关掉就立刻清掉池里上一次推的权重，不等下一个请求；打开则
-                # 由下一个请求照常推（此刻就算推也要先折一次剩余估算，没必要
-                # 为一个开关多付这一趟）。
-                POOL.apply_remaining_weights(None)
-        if "pool_separation_enabled" in payload:
-            raw = payload.get("pool_separation_enabled")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "pool_separation_enabled must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_pool_separation_enabled(ACCOUNTS_DIR, raw)
-            reply["pool_separation_enabled"] = raw
-        if "realm_fallback_enabled" in payload:
-            # 跨出口回退（默认关）：与 remaining_priority_enabled 同一形状——
-            # 严格 JSON 布尔，字符串 "false" 会是真值。
-            raw = payload.get("realm_fallback_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "realm_fallback_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_realm_fallback_enabled(ACCOUNTS_DIR, raw)
-            reply["realm_fallback_enabled"] = raw
-        if "restriction_hold_seconds" in payload:
-            raw = payload.get("restriction_hold_seconds")
-            try:
-                val = float(raw)
-                if val < 0:
-                    raise ValueError("negative")
-                saved = wb_settings.set_restriction_hold_seconds(ACCOUNTS_DIR, val)
-                clamp_restriction_holds(saved)
-                reply["restriction_hold_seconds"] = saved
-            except (ValueError, TypeError):
-                return self._error(400, "restriction_hold_seconds must be a non-negative number",
-                                   "invalid_request_error")
-        if "account_max_concurrent" in payload:
-            # 账号级并发上限：0 = 不限（默认，与上游一字不差）；1..10 = 每账号
-            # 同时最多几个 chat 请求。严格整数，字符串 "1" 不算数（它会被当成
-            # 布尔/字符串混进 settings.json，下次读出来就不是上限了）。
-            raw = payload.get("account_max_concurrent")
-            if isinstance(raw, bool) or not isinstance(raw, int):
-                return self._error(
-                    400, "account_max_concurrent must be a whole number",
-                    "invalid_request_error")
-            try:
-                value = wb_settings.set_account_max_concurrent(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            reply["account_max_concurrent"] = value
-        if "affinity_stable_key_enabled" in payload:
-            # 更稳的会话粘滞键：严格 JSON 布尔（字符串 "false" 会是真值）。
-            raw = payload.get("affinity_stable_key_enabled")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "affinity_stable_key_enabled must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_affinity_stable_key_enabled(ACCOUNTS_DIR, raw)
-            reply["affinity_stable_key_enabled"] = raw
-        if "log_db_enabled" in payload or "log_db_max_rows" in payload \
-                or "log_db_max_days" in payload or "log_db_max_bytes" in payload:
-            # 日志落库（默认关闭）：开关与三条保留上限一次提交里可以任选子集，
-            # 没带到的键原样保留。上限留空（null / "" / 0）一律存成「不限」。
-            log_db_touched = False
-            if "log_db_enabled" in payload:
-                raw = payload.get("log_db_enabled")
-                if not isinstance(raw, bool):
-                    return self._error(400, "log_db_enabled must be true or false",
-                                       "invalid_request_error")
-                wb_settings.set_log_db_enabled(ACCOUNTS_DIR, raw)
-                reply["log_db_enabled"] = raw
-                log_db_touched = True
-            for key, setter in (
-                    ("log_db_max_rows", wb_settings.set_log_db_max_rows),
-                    ("log_db_max_days", wb_settings.set_log_db_max_days),
-                    ("log_db_max_bytes", wb_settings.set_log_db_max_bytes)):
-                if key in payload:
-                    reply[key] = setter(ACCOUNTS_DIR, payload.get(key))
-                    log_db_touched = True
-            if log_db_touched:
-                apply_log_db_settings()
-        if "stats_tz_beijing" in payload:
-            # 统计时区（默认关）：关着的时候全部按宿主时区，与上游一字不差；
-            # 开启后所有对外可见时间与日 / 小时分桶改用固定 +08:00。保存后立即
-            # 生效，并清掉按日键缓存的表。
-            raw = payload.get("stats_tz_beijing")
-            if not isinstance(raw, bool):
-                return self._error(400, "stats_tz_beijing must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_stats_tz_beijing(ACCOUNTS_DIR, raw)
-            reply["stats_tz_beijing"] = raw
-            configure_timezone(raw)
-        if "accounts_collapsed" in payload:
-            # A disclosure state, and the only thing this branch may touch: the
-            # submission carries just this key, so the settings it does not name
-            # survive the write.
-            raw = payload.get("accounts_collapsed")
-            if not isinstance(raw, bool):
-                return self._error(400, "accounts_collapsed must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_accounts_collapsed(ACCOUNTS_DIR, raw)
-            reply["accounts_collapsed"] = raw
-        if "accounts_separate_tab" in payload:
-            # Same shape again: strictly a JSON boolean, because "false" as a
-            # string would be truthy and silently split the nav.
-            raw = payload.get("accounts_separate_tab")
-            if not isinstance(raw, bool):
-                return self._error(400, "accounts_separate_tab must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_accounts_separate_tab(ACCOUNTS_DIR, raw)
-            reply["accounts_separate_tab"] = raw
-        if "key_before_hidden" in payload:
-            # Same shape as accounts_collapsed: one disclosure state per
-            # submission, and strictly a JSON boolean, because "false" as a
-            # string would be truthy and silently fold the row away.
-            raw = payload.get("key_before_hidden")
-            if not isinstance(raw, bool):
-                return self._error(400, "key_before_hidden must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_key_before_hidden(ACCOUNTS_DIR, raw)
-            reply["key_before_hidden"] = raw
-        if "hidden_pages" in payload:
-            # A list of page keys, and the only thing this branch may touch: the
-            # submission carries just this key, so the settings it does not name
-            # survive the write. A bare string would iterate character by
-            # character and hide nothing but garbage, so anything that is not a
-            # list of strings is rejected outright rather than normalised away.
-            raw = payload.get("hidden_pages")
-            if not isinstance(raw, list) or any(not isinstance(k, str) for k in raw):
-                return self._error(400, "hidden_pages must be a list of page keys",
-                                   "invalid_request_error")
-            # Reply with the normalised list, not the raw one: keys the request
-            # spelled wrong are dropped on the way in, so the panel echoes back
-            # what was actually stored.
-            reply["hidden_pages"] = wb_settings.set_hidden_pages(ACCOUNTS_DIR, raw)
-        if "update_check_enabled" in payload:
-            # Strictly a JSON boolean, like the switches above: "false" as a
-            # string would be truthy and silently start the daily GitHub call.
-            raw = payload.get("update_check_enabled")
-            if not isinstance(raw, bool):
-                return self._error(400, "update_check_enabled must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_update_check_enabled(ACCOUNTS_DIR, raw)
-            reply["update_check_enabled"] = raw
-            if UPDATES and raw:
-                # Turning it on should not wait out the rest of the poll sleep.
-                UPDATES.wake()
-        if "update_check_proxy_slot" in payload:
-            raw = payload.get("update_check_proxy_slot")
-            if not isinstance(raw, str):
-                return self._error(400, "update_check_proxy_slot must be a string",
-                                   "invalid_request_error")
-            slot_id = raw.strip()
-            if (slot_id
-                    and slot_id != wb_settings.UPDATE_CHECK_PROXY_SYSTEM
-                    and not wb_settings.find_proxy_slot(ACCOUNTS_DIR, slot_id)):
-                return self._error(400, "update_check_proxy_slot does not exist",
-                                   "invalid_request_error")
-            reply["update_check_proxy_slot"] = (
-                wb_settings.set_update_check_proxy_slot(ACCOUNTS_DIR, slot_id))
-            if UPDATES:
-                # Apply the new route on the next check without a restart.
-                UPDATES.wake()
-        if "keep_backups" in payload:
-            # An integer count, not a boolean-ish string: "2" would otherwise
-            # be accepted by int() and "true" would silently become 1.
-            raw = payload.get("keep_backups")
-            if isinstance(raw, bool) or not isinstance(raw, int):
-                return self._error(400, "keep_backups must be an integer 0-3",
-                                   "invalid_request_error")
-            stored = wb_settings.set_keep_backups(ACCOUNTS_DIR, raw)
-            reply["keep_backups"] = stored
-            # The panel's hint promises this takes effect now: a lower value
-            # has to drop the extra folders immediately, not at the next update.
-            reply["pruned_backups"] = wb_update_request.apply_keep_backups(stored)
-        if "max_payload_mb" in payload:
-            try:
-                reply["max_payload_mb"] = wb_settings.set_max_payload_mb(ACCOUNTS_DIR, payload["max_payload_mb"])
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-        if "upstream" in payload:
-            raw = payload.get("upstream")
-            if not isinstance(raw, dict):
-                return self._error(400, "upstream must be an object",
-                                   "invalid_request_error")
-            try:
-                patch = wb_settings.validate_upstream_patch(raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_settings.set_upstream_config(ACCOUNTS_DIR, patch)
-            reply["upstream"] = _panel_upstream_config(ACCOUNTS_DIR)
-            reply["device_token_status"] = _panel_device_token_status(ACCOUNTS_DIR)
-        if "desktop_chat_compat" in payload:
-            raw = payload.get("desktop_chat_compat")
-            if not isinstance(raw, bool):
-                return self._error(
-                    400, "desktop_chat_compat must be true or false",
-                    "invalid_request_error")
-            wb_settings.set_desktop_chat_compat(ACCOUNTS_DIR, raw)
-            reply["desktop_chat_compat"] = raw
-        if "usage" in payload:
-            raw = payload.get("usage")
-            if not isinstance(raw, dict):
-                return self._error(400, "usage must be an object",
-                                   "invalid_request_error")
-            try:
-                patch = wb_settings.validate_usage_patch(raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_settings.set_usage_config(ACCOUNTS_DIR, patch)
-            reply["usage"] = wb_settings.usage_config(ACCOUNTS_DIR)
-        if "prompt" in payload:
-            raw = payload.get("prompt")
-            if not isinstance(raw, dict):
-                return self._error(400, "prompt must be an object",
-                                   "invalid_request_error")
-            try:
-                patch = wb_settings.validate_prompt_patch(raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_settings.set_prompt_config(ACCOUNTS_DIR, patch)
-            reply["prompt"] = wb_settings.prompt_config(ACCOUNTS_DIR)
-        if "window_probe" in payload:
-            raw = payload.get("window_probe")
-            if not isinstance(raw, bool):
-                return self._error(400, "window_probe must be true or false",
-                                   "invalid_request_error")
-            wb_settings.set_window_probe(ACCOUNTS_DIR, raw)
-            reply["window_probe"] = raw
-        if "quota_scan_models" in payload:
-            raw_models = payload.get("quota_scan_models")
-            # The watch list is either a list of model ids or nothing at all
-            # (clearing it switches the scanner off); anything else is a panel
-            # bug worth rejecting rather than silently dropping every model.
-            if raw_models is not None and not isinstance(raw_models, list):
-                return self._error(400, "quota_scan_models must be a list of model ids",
-                                   "invalid_request_error")
-            if isinstance(raw_models, list):
-                for item in raw_models:
-                    if item is not None and not isinstance(item, str):
-                        return self._error(400, "quota_scan_models holds a non-string entry",
-                                           "invalid_request_error")
-            if len(raw_models or []) > 200:
-                return self._error(400, "quota_scan_models cannot hold more than 200 models",
-                                   "invalid_request_error")
-            wb_settings.set_quota_scan_models(ACCOUNTS_DIR, raw_models)
-            reply["quota_scan_models_saved"] = len(
-                wb_settings.quota_scan_models(ACCOUNTS_DIR))
-        if "media" in payload:
-            # 媒体设置的写入点。**这张白名单是必须的**：_handle_settings_save 只认
-            # 显式列出的键，未列出的键会被静默忽略——前端会回「保存成功」而实际
-            # 什么都没落盘，那是这类改动最难查的一种坏法。
-            raw = payload.get("media")
-            if not isinstance(raw, dict):
-                return self._error(400, "media must be an object",
-                                   "invalid_request_error")
-            try:
-                patch = wb_settings.validate_media_patch(raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_settings.set_media_config(ACCOUNTS_DIR, patch)
-            reply["media"] = wb_settings.media_config(ACCOUNTS_DIR)
-        if "codearts" in payload:
-            raw = payload.get("codearts")
-            if not isinstance(raw, dict):
-                return self._error(400, "codearts must be an object",
-                                   "invalid_request_error")
-            try:
-                wb_codearts.save_config(ACCOUNTS_DIR, raw)
-            except ValueError as exc:
-                return self._error(400, str(exc), "invalid_request_error")
-            wb_codearts.invalidate_models()
-            wb_codearts.invalidate_overview()
-            reply["codearts"] = wb_codearts.masked_config(ACCOUNTS_DIR)
-            if reconcile_codearts_realm():
-                reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国际版；"
-                                    "绑定 CodeArts 的 Key 需要改绑后才能继续使用。")
-        new_key = payload.get("api_key")
-        if new_key is not None:
-            new_key = str(new_key).strip()
-            if new_key and len(new_key) < 4:
-                return self._error(400, "api key must be at least 4 characters",
-                                   "invalid_request_error")
-            global API_KEY, API_KEY_FILE_SET
-            wb_settings.set_api_key(ACCOUNTS_DIR, new_key)
-            API_KEY = new_key
-            API_KEY_FILE_SET = True
-            reply["api_key_set"] = bool(new_key)
-        if payload.get("restart_scheduler"):
-            if SCHEDULER:
-                SCHEDULER.stop()
-                SCHEDULER.start()
-            reply["scheduler"] = "restarted"
-        reply.update(runtime_settings_view())
+                reply, effects = wb_panel_settings.apply(
+                    ACCOUNTS_DIR, payload, configured_keys=configured_keys,
+                    realm_selectable=_realm_selectable)
+            except wb_panel_settings.Rejected as exc:
+                return self._error(exc.status, str(exc), exc.kind)
+            except OSError as exc:
+                log("settings commit failed: %s" % exc, level="ERROR")
+                return self._error(500, "could not save settings", "server_error")
+            _apply_panel_settings_effects(effects, reply)
+            reply.update(runtime_settings_view())
         return self._json(200, reply)
 
     def _handle_proxy_slots(self, path, payload):
@@ -25445,15 +26964,18 @@ class Handler(BaseHTTPRequestHandler):
         """
         if isinstance(payload, dict):
             explicit = str(payload.get("realm") or "").strip().lower()
-            if explicit in ("intl", "cn"):
+            if explicit in wb_settings.TEXT_CHANNELS:
                 return explicit
         try:
             bound = self._key_realm()
         except Exception:
             bound = ""
-        if bound in ("intl", "cn"):
+        if bound in wb_settings.TEXT_CHANNELS:
             return bound
-        return CURRENT_REALM if CURRENT_REALM in ("intl", "cn") else "intl"
+        if _realm_selectable(CURRENT_REALM):
+            return CURRENT_REALM
+        options = realm_options()
+        return options[0] if options else "intl"
 
     def _agents_models(self, realm=None):
         """Flat model list for the picker; bundled intl+cn catalog, deduped.
@@ -25468,6 +26990,12 @@ class Handler(BaseHTTPRequestHandler):
         "intl+cn" in the line above only holds for the bundled fallback
         below, which is what runs when the live catalogue is unavailable.
         """
+        channel = wb_channels.BY_REALM.get(realm)
+        if channel and channel.adapter != "workbuddy":
+            models, _ = MODEL_GATEWAY.catalog(route_id=channel.route_id)
+            return models
+        if realm in ("intl", "cn") and not _realm_selectable(realm):
+            return []
         models = []
         seen = set()
         try:
@@ -25491,6 +27019,8 @@ class Handler(BaseHTTPRequestHandler):
                 seen.add(mid)
                 meta = meta if isinstance(meta, dict) else {}
                 entry = {"id": mid}
+                if realm == "intl" and wb_tiers.requires_pro(mid, realm):
+                    entry["entitlement"] = {"source": "catalog", "required": "standard"}
                 # 与 /v1/models 走同一条查找链（上游值 > 内建知识表 > 本地缓存 >
                 # 默认）：否则一键配置写进客户端的窗口会和网关自己宣告的对不上
                 # （目录里的 contextWindow.defaultLength 只是桌面端的默认档，
@@ -25568,6 +27098,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return
 
+    @staticmethod
+    def _agents_api_models(api_key, channels=None):
+        key = identify_key(api_key) if api_key else None
+        if key is None and auth_required():
+            return []
+        models = []
+        for channel in channels or wb_channels.API_CATALOG_REALMS:
+            entries, _ = MODEL_GATEWAY.catalog(key, route_id=wb_channels.BY_REALM[channel].route_id)
+            models.extend(entries)
+        return models
+
     def _get_agents(self, payload=None):
         if not self._agents_client_allowed():
             # 远程看板（服务端 / Docker / OpenWrt）：一键配置改的是网关所在
@@ -25594,13 +27135,22 @@ class Handler(BaseHTTPRequestHandler):
             keys = []
         selection = wb_settings.agent_model_selection(ACCOUNTS_DIR)
         realm = self._agents_realm(payload)
+        api_channels = wb_channels.API_CATALOG_REALMS
+        try:
+            api_key = self._agents_resolve_key(payload or {}, [])
+            bound = (identify_key(api_key) or {}).get("realm")
+            if bound in api_channels:
+                realm = bound
+            api_models = self._agents_api_models(api_key, (realm,) if realm in api_channels else None)
+        except wb_agents.AgentConfigError:
+            api_models = []
         return self._json(200, {
             "enabled": True,
             # 这份目录属于哪个出口：面板据此在标题旁标注，避免「以为在配
             # 国际版、实际拿到国内版清单」这种看不见的错位。
             "realm": realm,
             "clients": list(wb_agents.overview(ACCOUNTS_DIR).values()),
-            "models": self._agents_models(realm),
+            "models": (api_models if realm in api_channels else self._agents_models(realm) + api_models),
             # 「网关模型清单」里勾选的模型：一键配置只把这些写进客户端。
             # None（从未保存）时给空列表，由 models_configured 区分「没选过」
             # 与「选了 0 个」——前者 apply 退回完整目录，后者 apply 拒绝。
@@ -25664,6 +27214,16 @@ class Handler(BaseHTTPRequestHandler):
         # 出口的目录：否则国际版模型在这里查不到规格，写进客户端的清单里只剩
         # 一个 id，DSH / Crush 这类客户端拿不到档位控件。
         realm = self._agents_realm(payload)
+        warnings = []
+        try:
+            api_key = self._agents_resolve_key(payload, warnings)
+        except wb_agents.AgentConfigError as exc:
+            return self._error(400, str(exc), "invalid_request_error")
+        api_channels = wb_channels.API_CATALOG_REALMS
+        bound = (identify_key(api_key) or {}).get("realm")
+        if bound in api_channels:
+            realm = bound
+        api_models = {entry["id"]: entry for entry in Handler._agents_api_models(api_key)}
         models = payload.get("models")
         if models is None:
             # 前端没带清单（老看板 / 直接调接口）：优先用「网关模型清单」里
@@ -25671,9 +27231,22 @@ class Handler(BaseHTTPRequestHandler):
             # 完整目录。
             selection = wb_settings.agent_model_selection(ACCOUNTS_DIR)
             if selection is None:
-                models = self._agents_models(realm)
+                models = ([entry for entry in api_models.values() if entry["route_realm"] == realm]
+                          if realm in api_channels else self._agents_models(realm))
+                if realm == "intl":
+                    def _account_paid(account):
+                        paid = account.tier_paid() if hasattr(account, "tier_paid") else None
+                        if paid is not None:
+                            return paid is True
+                        return bool(getattr(account, "is_paid_user", False))
+                    if not any(
+                        account.realm == "intl" and account.enabled and _account_paid(account)
+                        for account in (POOL.accounts if POOL else [])
+                    ):
+                        models = [model for model in models if not model.get("entitlement")]
             else:
-                models = [{"id": mid} for mid in selection]
+                models = [{"id": mid} for mid in selection
+                          if realm not in api_channels or mid.startswith(wb_channels.BY_REALM[realm].route_id + "/")]
         if not isinstance(models, list):
             return self._error(400, "models must be a list",
                                "invalid_request_error")
@@ -25691,23 +27264,17 @@ class Handler(BaseHTTPRequestHandler):
         # 写出来的模型列表只有 id，客户端就只能吃自己的内置默认值。
         try:
             specs = {}
-            for spec in self._agents_models(realm):
+            for spec in self._agents_models(realm) if realm not in api_channels else ():
                 if isinstance(spec, dict) and spec.get("id"):
                     specs[str(spec["id"])] = spec
         except Exception:
             specs = {}
-        cleaned_models = enrich_agent_models(cleaned_models, specs)
         if not cleaned_models and client_id in MODEL_EMBEDDING_CLIENTS:
             return self._error(
                 400,
                 "请先在「网关模型清单」中勾选至少一个模型：只有勾选的模型"
                 "才会写入客户端配置",
                 "invalid_request_error")
-        warnings = []
-        try:
-            api_key = self._agents_resolve_key(payload, warnings)
-        except wb_agents.AgentConfigError as exc:
-            return self._error(400, str(exc), "invalid_request_error")
         if not api_key:
             if auth_required():
                 return self._error(
@@ -25716,6 +27283,25 @@ class Handler(BaseHTTPRequestHandler):
             api_key = "wb-local"
             warnings.append("gateway has no key configured; wrote placeholder "
                             "'wb-local' (auth is off, so any value works)")
+        aliases = wb_settings.effective_model_aliases(ACCOUNTS_DIR)
+
+        def qualify_model(name):
+            name = str(name).strip() if name is not None else None
+            return MODEL_GATEWAY.qualify(realm, aliases.get(name, name))
+
+        model = qualify_model(model)
+        cleaned_models = enrich_agent_models(cleaned_models, specs)
+        cleaned_models = [dict(item, id=qualify_model(item["id"])) for item in cleaned_models]
+        cleaned_models = enrich_agent_models(cleaned_models, api_models)
+        model_ids = {mid for mid in [model] + [item["id"] for item in cleaned_models] if mid}
+        if bound in api_channels and any(
+                not mid.startswith(wb_channels.BY_REALM[bound].route_id + "/") for mid in model_ids):
+            return self._error(403, "The selected gateway key is bound to " + bound,
+                               "permission_error")
+        requested = {mid for mid in model_ids if mid.partition("/")[0] in wb_channels.API_CATALOG_ROUTES}
+        if not requested.issubset(api_models):
+            return self._error(403, "The selected gateway key cannot use the requested channel models",
+                               "permission_error")
         try:
             result = wb_agents.integrate(
                 ACCOUNTS_DIR, client_id, base_url, api_key,
@@ -25852,10 +27438,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_codearts_overview(self):
         cfg = wb_codearts.load_config(ACCOUNTS_DIR)
-        if not wb_codearts.configured_config(cfg):
-            return self._error(
-                503, "CodeArts 出口未启用：请到设置页填写 Base URL 和 API Key。",
-                "invalid_request_error")
         try:
             data = wb_codearts.overview(cfg)
         except wb_codearts.CodeArtsError as exc:
@@ -25869,10 +27451,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_codearts_accounts(self):
         cfg = wb_codearts.load_config(ACCOUNTS_DIR)
-        if not wb_codearts.configured_config(cfg):
-            return self._error(
-                503, "CodeArts 出口未启用：请到设置页填写 Base URL 和 API Key。",
-                "invalid_request_error")
         try:
             data = wb_codearts.overview(cfg)
         except wb_codearts.CodeArtsError as exc:
@@ -25906,10 +27484,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "expected a JSON object",
                                "invalid_request_error")
         cfg = wb_codearts.load_config(ACCOUNTS_DIR)
-        if not wb_codearts.configured_config(cfg):
-            return self._error(
-                503, "CodeArts 出口未启用：请到设置页填写 Base URL 和 API Key。",
-                "invalid_request_error")
         uid = str(payload.get("uid") or "").strip()
         try:
             if path == "/codearts/test":
@@ -26523,12 +28097,12 @@ class Handler(BaseHTTPRequestHandler):
                                     "panel session, not an API key",
                                "invalid_request_error")
         new_realm = payload.get("realm")
-        if new_realm not in ("intl", "cn", "codearts"):
-            return self._error(400, "realm must be intl, cn or codearts",
+        if new_realm not in wb_settings.TEXT_CHANNELS:
+            return self._error(400, "realm must be a configured text channel",
                                "invalid_request_error")
-        if new_realm == "codearts" and not _realm_selectable("codearts"):
+        if not _realm_selectable(new_realm):
             return self._error(
-                400, "codearts realm is not configured; enable it in settings first",
+                400, "%s realm is not configured; enable it in settings first" % new_realm,
                 "invalid_request_error")
         save_persisted_realm(new_realm)
         return self._json(200, {"ok": True, "current": CURRENT_REALM, "persisted": True})
@@ -27318,13 +28892,14 @@ class Handler(BaseHTTPRequestHandler):
             "encrypted_content": _encode_compaction_summary(summary),
         }
         usage = _responses_usage(chat_obj.get("usage")) or {}
+        public_model = wb_model_gateway.response_model(model)
         if not want_stream:
             obj = {
                 "id": _new_id("resp_"),
                 "object": "response",
                 "created_at": int(time.time()),
                 "status": "completed",
-                "model": model,
+                "model": public_model,
                 "output": [item],
                 "output_text": "",
                 "metadata": {},
@@ -27354,7 +28929,7 @@ class Handler(BaseHTTPRequestHandler):
             "id": resp_id,
             "object": "response",
             "created_at": int(time.time()),
-            "model": model,
+            "model": public_model,
             "output": [item],
             "output_text": "",
             "metadata": {},
@@ -27403,6 +28978,7 @@ class Handler(BaseHTTPRequestHandler):
                     holder.pop("suppress_completion", None)
                     holder["suppress_lifecycle"] = rounds > 0
                     for frame in stream_responses_events(upstream, model, holder):
+                        wb_panel_events.tick()
                         if first_ms is None:
                             first_ms = int((time.time() - t_start) * 1000)
                         heartbeat.write(clean_responses_frame(frame))
@@ -27456,12 +29032,23 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
-        record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
-                     ttft_ms=first_ms,
-                     gen_ms=(wall - first_ms) if first_ms is not None else None,
-                     fp=fp, account=account.uid, realm=realm,
-                     key=self._key_id(), effort=effort,
-                     outcome=("failed" if holder.get("empty_reasoning") else "completed"))
+        if holder.get("failed"):
+            record_error(
+                model, holder.get("error_status", 502),
+                "upstream responses stream returned an error frame",
+                elapsed_ms=wall, account=account.uid,
+                usage=holder.get("usage"), stream=True,
+                ttft_ms=first_ms,
+                gen_ms=(wall - first_ms) if first_ms is not None else None,
+                fp=fp, outcome="failed", realm=realm,
+                key=self._key_id())
+        else:
+            record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
+                         ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, account=account.uid, realm=realm,
+                         key=self._key_id(), effort=effort,
+                         outcome=("failed" if holder.get("empty_reasoning") else "completed"))
         return
 
     def _responses_nonstream_response(self, upstream, model, custom_names, request_meta, fp, account, t_start, namespace_map=None, base_body=None, session_key=None, realm=None, effort=None, allow_web_tools=True):
@@ -27481,10 +29068,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj = aggregate_stream(upstream, model, None)
             except Exception as exc:
-                record_error(model, 502, str(exc),
+                status = 400 if isinstance(exc, StreamRequestError) else 502
+                record_error(model, status, str(exc),
                              elapsed_ms=int((time.time() - t_start) * 1000),
                              account=account.uid, realm=realm, key=self._key_id())
-                return self._error(502, f"upstream stream error: {exc}")
+                return self._error(status, f"upstream stream error: {exc}",
+                                   "invalid_request_error" if status == 400 else "server_error")
             calls = internal_calls_from_chat(chat_obj, web_tools=web_tools)
             if not calls:
                 break
@@ -27538,6 +29127,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_messages(self, payload):
         """Serve an Anthropic Messages request through the chat pipeline."""
+        web_meta = None
+        try:
+            import wb_webgateway
+
+            payload, web_meta = wb_webgateway.prepare_anthropic(
+                payload, {"key_entry": getattr(self, "key_entry", None),
+                          "key_id": self._key_id()})
+        except Exception as exc:
+            log("web gateway: anthropic prepare failed: %s" % exc,
+                level="WARN", tag="webgateway")
         try:
             chat_req = messages_to_chat(payload)
         except ValueError as exc:
@@ -27578,6 +29177,10 @@ class Handler(BaseHTTPRequestHandler):
             if req_realm == "codearts":
                 return self._handle_codearts_messages(
                     chat_req, session_key, model, want_stream, fp, t_start)
+            if web_meta and web_meta.get("multi"):
+                return self._messages_web_loop(
+                    chat_req, session_key, req_realm, explicit_realm, model,
+                    want_stream, fp, t_start, web_meta)
             upstream, account, effort = open_upstream_with_fallback(
                 chat_req, session_key=session_key, target_realm=req_realm,
                 allow_realm_fallback=not explicit_realm,
@@ -27647,18 +29250,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start,
                     base_body=chat_req, session_key=session_key,
-                    realm=req_realm, effort=effort)
+                    realm=req_realm, effort=effort, web_meta=web_meta)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start,
                 base_body=chat_req, session_key=session_key,
-                realm=req_realm, effort=effort)
+                realm=req_realm, effort=effort, web_meta=web_meta)
 
     def _messages_nonstream_response(self, upstream, model, fp, account, t_start,
                                      base_body=None, session_key=None, realm=None,
-                                     effort=None):
+                                     effort=None, web_meta=None):
         try:
             chat_obj = aggregate_stream(upstream, model, None)
             result = chat_to_messages(chat_obj)
+            if web_meta:
+                try:
+                    import wb_webgateway.protocols.anthropic as web_anthropic
+
+                    result = web_anthropic.decorate_message(result, web_meta)
+                except Exception:
+                    pass
             wall = int((time.time() - t_start) * 1000)
             record_upstream_usage(upstream, model, chat_obj.get("usage"), stream=False, elapsed_ms=wall,
                          fp=fp, account=account.uid, realm=realm,
@@ -27666,10 +29276,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
         except Exception as exc:
             wall = int((time.time() - t_start) * 1000)
-            record_error(model, 502, "messages upstream error: %s" % exc,
+            status = 400 if isinstance(exc, StreamRequestError) else 502
+            record_error(model, status, "messages upstream error: %s" % exc,
                          elapsed_ms=wall, account=account.uid, realm=realm,
                          key=self._key_id())
-            return self._anthropic_error(502, "upstream stream error: %s" % exc)
+            return self._anthropic_error(status, "upstream stream error: %s" % exc)
         finally:
             try:
                 upstream.close()
@@ -27678,7 +29289,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _messages_stream_response(self, upstream, model, fp, account, t_start,
                                   base_body=None, session_key=None, realm=None,
-                                  session_meta=None, effort=None):
+                                  session_meta=None, effort=None, web_meta=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -27692,7 +29303,9 @@ class Handler(BaseHTTPRequestHandler):
             lambda data: (self.wfile.write(data), self.wfile.flush()))
         try:
             with heartbeat:
-                for frame in stream_messages_events(upstream, model, holder):
+                for frame in stream_messages_events(upstream, model, holder,
+                                                    web_meta=web_meta):
+                    wb_panel_events.tick()
                     if first_ms is None:
                         first_ms = int((time.time() - t_start) * 1000)
                     heartbeat.write(frame)
@@ -27723,17 +29336,72 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         wall = int((time.time() - t_start) * 1000)
-        record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
-                     ttft_ms=first_ms,
-                     gen_ms=(wall - first_ms) if first_ms is not None else None,
-                     fp=fp, account=account.uid, realm=realm,
-                     key=self._key_id(), effort=effort)
+        if holder.get("failed"):
+            record_error(
+                model, holder.get("error_status", 502),
+                "upstream messages stream returned an error frame",
+                elapsed_ms=wall, account=account.uid,
+                usage=holder.get("usage"), stream=True,
+                ttft_ms=first_ms,
+                gen_ms=(wall - first_ms) if first_ms is not None else None,
+                fp=fp, outcome="failed", realm=realm,
+                key=self._key_id())
+        else:
+            record_upstream_usage(upstream, model, holder.get("usage"), stream=True, elapsed_ms=wall,
+                         ttft_ms=first_ms,
+                         gen_ms=(wall - first_ms) if first_ms is not None else None,
+                         fp=fp, account=account.uid, realm=realm,
+                         key=self._key_id(), effort=effort)
         return
 
     def do_POST(self):
         if not self._apply_pinned_route():
             return
         path = self.path.split("?")[0]
+        gateway_operation = wb_model_gateway.POST_OPERATIONS.get(path)
+        if path == "/v1/accounts/authorize":
+            started = time.time()
+            if not self._external_authorized("account:auth"):
+                if self._external_auth_failure_status() != 401:
+                    self._external_call_log(
+                        path, "POST", self._external_auth_failure_status(), "", started)
+                return
+            payload = self._payload_or_error()
+            if payload is None:
+                self._external_call_log(path, "POST", 400, "", started)
+                return
+            realm = self._external_realm(payload.get("realm"))
+            if not realm:
+                return self._external_error(path, "POST", "", started, 400,
+                                            "realm must be cn or intl")
+            if POOL is None:
+                return self._external_error(path, "POST", realm, started, 503,
+                                            "account pool unavailable", "api_error")
+            try:
+                started_login = POOL.start_login(
+                    realm=realm, platform="CLI", proxy_slot=None, taken_slots=())
+                auth_url = str(
+                    (started_login or {}).get("authUrl") or "").strip()
+                state = str((started_login or {}).get("state") or "").strip()
+                if not auth_url or not state:
+                    raise RuntimeError("authorization response is incomplete")
+                key_id = (getattr(self, "external_key_entry", None) or {}).get("id") or ""
+                request_id = EXTERNAL_AUTH_REQUESTS.create(
+                    realm, state, auth_url, key_id=key_id)
+            except Exception as exc:
+                log("external API authorization start failed: %s" % str(exc)[:240],
+                    level="WARN", tag="api")
+                return self._external_error(path, "POST", realm, started, 502,
+                                            "could not start authorization",
+                                            "api_error")
+            return self._external_json(path, "POST", realm, started, 200, {
+                "request_id": request_id,
+                "status": "pending",
+                "realm": realm,
+                "auth_url": auth_url,
+            })
+        if path == "/api/external/keys":
+            return self._handle_external_keys_post()
         # Arrival trace for the model routes only, before any body work: the
         # chat log line is written after the body is in hand, so a request whose
         # upload is slow (or that a CDN in front of us is still buffering) left
@@ -27752,6 +29420,14 @@ class Handler(BaseHTTPRequestHandler):
             # 根本不发 body，排空会一直等一个永远不会到的载荷。
             self._handle_expect_continue()
             self._discard_body()
+        if path.startswith(wb_model_gateway.GEMINI):
+            # Gemini 原生入口：转成 Chat 请求后走本进程的 /v1/chat/completions，
+            # 响应再转回 GenerateContentResponse（含 groundingMetadata）。
+            return self._route_gemini(path)
+        if path.startswith("/v1/tools/"):
+            # web 网关的三个能力端点（搜索 / 抓取 / 搜索+抓取）。鉴权与
+            # 请求体处理都复用既有管线，不认识该路径时内部回 404。
+            return self._route_web_gateway(path)
         if path == "/console/toggle":
             # Panel-only management write: 收起/唤出本进程自己的控制台窗口，
             # 与设置、定价那几个写入同一个门。按钮带 `{}` body，
@@ -27898,7 +29574,8 @@ class Handler(BaseHTTPRequestHandler):
         # chat 的并发槽，也不进 chat 的模型别名与 body 改写。不在这行放行，它们
         # 会连"开关关着就 404"都走不到——直接被这里判成 not found。
         is_media_route = path in MEDIA_POST_PATHS
-        if not is_account_route and not is_messages_route and not is_media_route                 and path not in (
+        is_audio_route = path in AUDIO_POST_PATHS
+        if not is_account_route and not is_messages_route and not is_media_route and not is_audio_route and path not in (
                     "/v1/chat/completions", "/chat/completions",
                     "/v1/completions", "/completions",
                     "/v1/responses", "/responses",
@@ -27910,11 +29587,27 @@ class Handler(BaseHTTPRequestHandler):
                     401, "missing or invalid API key", "authentication_error")
         elif not self._authorized():
             return
+        # 账号管理类 POST 是面板自己的写操作，不算一次模型调用，不进实时视图。
+        if not is_account_route:
+            _panel_trace(self, path)
+        if is_audio_route:
+            if any(realm in wb_channels.API_CATALOG_REALMS
+                   for realm in (self._key_realm(), self._request_realm())):
+                return self._error(400, "This channel serves text models on this gateway",
+                                   "invalid_request_error")
+            kind = "tts" if path.endswith("/speech") else "asr"
+            if not wb_settings.audio_enabled(ACCOUNTS_DIR, kind):
+                return self._error(
+                    403,
+                    "%s is disabled; enable it in Settings -> Media"
+                    % ("TTS" if kind == "tts" else "ASR"),
+                    "permission_error")
         if is_media_route and not wb_pool_scope.entry_allows(wb_pool_scope.SCOPE_MEDIA):
             return self._error(
                 403, "这个入口只服务文本模型；图片 / 视频请走媒体号池的入口",
                 "pool_boundary")
-        if not is_media_route and not wb_pool_scope.entry_allows(wb_pool_scope.SCOPE_TEXT):
+        if (not is_media_route
+                and not wb_pool_scope.entry_allows(wb_pool_scope.SCOPE_TEXT)):
             return self._error(
                 503, "这个入口只服务图片 / 视频生成；文本模型请走文本号池的入口",
                 "pool_boundary")
@@ -27929,7 +29622,9 @@ class Handler(BaseHTTPRequestHandler):
                 "Enable it in the Settings panel or set WB_ENABLE_ANTHROPIC_MESSAGES=1 "
                 "to opt in at your own risk (see issue #367).",
                 "invalid_request_error")
-        if is_media_route:
+        if is_audio_route:
+            payload = self._audio_payload_or_error(path)
+        elif is_media_route:
             # 改图的输入图是 data URL，8 MB 原图编码后约 10.7 MB；通用上限
             # （默认 16 MB，还可能被 max_payload_mb 调小）会把一次合法请求判成 413。
             payload = self._payload_or_error_for_media()
@@ -27937,8 +29632,47 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._payload_or_error(allow_list=(path == "/accounts/import"))
         if payload is None:
             return
+        wb_panel_events.meta(
+            payload.get("model") if isinstance(payload, dict) else None,
+            payload.get("stream") if isinstance(payload, dict) else None)
+        model = payload.get("model") if isinstance(payload, dict) else None
+        legacy_text = gateway_operation is None and not (is_account_route or is_media_route or is_audio_route)
+        legacy_realm = (self._key_realm() or self._request_realm() or CURRENT_REALM) if legacy_text else None
+        legacy_api = legacy_realm in wb_channels.API_CATALOG_REALMS
+        if legacy_realm in wb_settings.TEXT_CHANNELS and not _realm_selectable(legacy_realm):
+            message = "Text channel is disabled or unavailable: " + legacy_realm
+            if is_messages_route:
+                return self._anthropic_error(503, message, "overloaded_error")
+            return self._error(503, message, "server_error")
+        if legacy_api:
+            # Canonical /v1 paths still require an explicit provider-qualified ID.
+            gateway_operation = wb_model_gateway.POST_OPERATIONS.get(path) or wb_model_gateway.POST_OPERATIONS.get("/v1" + path)
+            if gateway_operation is None:
+                return self._error(400, "Unsupported operation for " + legacy_realm, "invalid_request_error")
+            if isinstance(model, str):
+                model = MODEL_GATEWAY.qualify(legacy_realm, model)
+        if gateway_operation is not None:
+            try:
+                route = self._resolve_routed_model(model, gateway_operation)
+                if legacy_api and route.usage_realm != legacy_realm:
+                    raise wb_model_gateway.RouteError(
+                        403, "model_not_allowed", "model does not belong to the selected text channel")
+            except wb_model_gateway.RouteError as exc:
+                if is_messages_route:
+                    return self._anthropic_error(exc.status, str(exc))
+                return self._json(exc.status, {"error": {
+                    "type": "server_error" if exc.status >= 500 else "invalid_request_error",
+                    "code": exc.code, "message": str(exc)}})
+            self._client_model = route.public_model
+            return route.run(Handler._dispatch_text_request, self, path,
+                             dict(payload, model=route.model), is_messages_route, route)
+        if not is_account_route and not is_media_route and not is_audio_route:
+            if self._maybe_web_model(payload, is_messages_route):
+                return
         if is_account_route:
             return self._handle_accounts(path, payload)
+        if is_audio_route:
+            return self._handle_audio_post(path, payload)
         if is_media_route:
             return self._handle_media_post(path, payload)
         try:
@@ -27955,6 +29689,9 @@ class Handler(BaseHTTPRequestHandler):
             self._client_model = ""
         _apply_model_aliases(payload, aliases)
         _apply_background_model_alias(payload)
+        return Handler._dispatch_text_request(self, path, payload, is_messages_route)
+
+    def _dispatch_text_request(self, path, payload, is_messages_route, route=None):
         # 日 token 限量（单位 M，0/缺省 = 不限）。放在并发槽位之前判断：
         # 已经被限的 key 不该先排队等 WB_CHAT_SLOT_WAIT 秒再被拒。
         # 用量来自 _daily_usage 的 keytokens 视图（默认 15s 缓存）。
@@ -28003,6 +29740,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if is_messages_route:
                 if path.endswith("/count_tokens"):
+                    if route is not None:
+                        return route.dispatch(self, payload)
                     return self._handle_messages_count_tokens(payload)
                 if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
                     message = ("gateway is at its concurrent chat limit "
@@ -28011,6 +29750,8 @@ class Handler(BaseHTTPRequestHandler):
                                  stream=payload.get("stream"), key=self._key_id())
                     return self._anthropic_error(503, message, "overloaded_error")
                 try:
+                    if route is not None:
+                        return route.dispatch(self, payload)
                     return self._handle_messages(payload)
                 finally:
                     _chat_slots.release()
@@ -28021,6 +29762,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "gateway is at its concurrent chat limit "
                                         "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
             try:
+                if route is not None:
+                    return route.dispatch(self, payload)
                 return self._dispatch_chat_post(path, payload)
             finally:
                 _chat_slots.release()
@@ -28296,6 +30039,8 @@ class Handler(BaseHTTPRequestHandler):
             leak_filter = LeakedToolCallStreamFilter()
             synthesized_calls = False
             pending_finish = None
+            stream_error = False
+            stream_error_status = 502
             # 写出缓冲：一个读取块里的事件合成一次 write。
             # wfile 是 wbufsize=0 的**无缓冲**文件（StreamRequestHandler 默认），
             # 每个 chunk 直接落成一次 sendall —— 一次 syscall 加一次 GIL 交还。
@@ -28309,7 +30054,8 @@ class Handler(BaseHTTPRequestHandler):
             # headers arrive: a stream that dies mid-body must leave a streak
             # behind (issue #522). retried means this request already had a
             # failed read; a successful retry does not erase that signal.
-            egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
+            egress_on = (wb_model_gateway.chat_adapter() is None
+                         and wb_settings.egress_backoff_enabled(ACCOUNTS_DIR))
             egress_key = None
             if egress_on:
                 egress_key = wb_upstream_pool.egress_key(
@@ -28345,6 +30091,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with heartbeat:
                     for line in iter_sse_lines(upstream, before_read=before_read):
+                        wb_panel_events.tick()
                         data = strip_data_prefix(line.decode("utf-8", "replace"))
                         if data == "[DONE]":
                             if os.environ.get("WB_STOP_AT_SSE_DONE", "").strip().lower() in ("1", "true", "yes", "on"):
@@ -28357,6 +30104,16 @@ class Handler(BaseHTTPRequestHandler):
                             maybe = json.loads(data)
                         except Exception:
                             maybe = None
+                        failure = _sse_error_fields(maybe)
+                        if failure:
+                            message, code = failure
+                            pending_finish = "error"
+                            stream_error = True
+                            stream_error_status = _sse_error_status(code)
+                            flush_out()
+                            heartbeat.write(chat_stream_error_frame(
+                                message, code=code))
+                            break
                         if isinstance(maybe, dict):
                             u = maybe.get("usage")
                             if u:
@@ -28409,20 +30166,21 @@ class Handler(BaseHTTPRequestHandler):
                         if not cleaned:
                             continue
                         write_chunk(cleaned)
-                    release(leak_filter.flush())
-                    if synthesized_calls or pending_finish is not None:
-                        write_chunk(chat_finish_chunk(
-                            model, "tool_calls" if synthesized_calls else pending_finish, chunk_id=stream_chunk_id))
-                    if last_usage is not None:
-                        write_chunk(chat_usage_chunk(
-                            model, last_usage, chunk_id=stream_chunk_id))
-                    flush_out()
-                    if not emitted:
-                        err = json.dumps({"error": {
-                            "message": "empty upstream stream",
-                            "type": "server_error"}})
-                        heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
-                    heartbeat.write(b"data: [DONE]\n\n")
+                    if not stream_error:
+                        release(leak_filter.flush())
+                        if synthesized_calls or pending_finish is not None:
+                            write_chunk(chat_finish_chunk(
+                                echo_model, "tool_calls" if synthesized_calls else pending_finish, chunk_id=stream_chunk_id))
+                        if last_usage is not None:
+                            write_chunk(chat_usage_chunk(
+                                echo_model, last_usage, chunk_id=stream_chunk_id))
+                        flush_out()
+                        if not emitted:
+                            err = json.dumps({"error": {
+                                "message": "empty upstream stream",
+                                "type": "server_error"}})
+                            heartbeat.write(f"data: {err}\n\n".encode("utf-8"))
+                        heartbeat.write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 # Client hung up; still account for what upstream produced.
                 wall = int((time.time() - t_start) * 1000)
@@ -28500,7 +30258,8 @@ class Handler(BaseHTTPRequestHandler):
                     }
             outcome = "failed" if pending_finish == "error" else "completed"
             if outcome == "failed":
-                record_error(getattr(upstream, "_wb_billed_model", model), 502, "upstream stream finished with error",
+                record_error(getattr(upstream, "_wb_billed_model", model), stream_error_status,
+                             "upstream stream finished with error",
                              elapsed_ms=wall, account=account.uid,
                              usage=last_usage, stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
@@ -28515,7 +30274,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_nonstream_response(self, upstream, model, fp, account, t_start, effort=None,
                                  realm=None):
-        egress_on = wb_settings.egress_backoff_enabled(ACCOUNTS_DIR)
+        egress_on = (wb_model_gateway.chat_adapter() is None
+                     and wb_settings.egress_backoff_enabled(ACCOUNTS_DIR))
         egress_key = None
         if egress_on:
             egress_key = wb_upstream_pool.egress_key(
@@ -28524,11 +30284,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             result = aggregate_stream(upstream, model, None)
         except Exception as exc:
-            if egress_on and egress_key:
+            status = 400 if isinstance(exc, StreamRequestError) else 502
+            if status == 502 and egress_on and egress_key:
                 wb_egress.note_transient(egress_key)
-            record_error(model, 502, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
+            record_error(model, status, str(exc), elapsed_ms=int((time.time() - t_start) * 1000),
                          account=account.uid, realm=realm, key=self._key_id())
-            return self._error(502, f"upstream stream error: {exc}")
+            return self._error(status, f"upstream stream error: {exc}",
+                               "invalid_request_error" if status == 400 else "server_error")
         finally:
             try:
                 upstream.close()
@@ -28899,10 +30661,15 @@ def _log_startup_summary(args, api_key_generated):
         log("catalog    : app cache not found - will use the model API instead")
     log(f"account    : {rep.uid if rep else chr(45)} @ {rep.domain if rep else chr(45)}")
     log(f"issuer     : {wb_accounts.jwt_issuer(rep.access_token) if rep else chr(45)}")
-    log("realm      : %s (%s)" % (
-        CURRENT_REALM,
-        "www.workbuddy.ai" if CURRENT_REALM == "intl"
-        else urllib.parse.urlsplit(wb_identity.CN_CHAT_BASE).netloc))
+    realm_host = {"intl": "www.workbuddy.ai",
+                  "cn": urllib.parse.urlsplit(wb_identity.CN_CHAT_BASE).netloc}
+    realm_host.update({realm: urllib.parse.urlsplit(url).netloc
+                       for realm, url in wb_api_channels.CHAT_BASE.items()})
+    if CURRENT_REALM == wb_minimax.ROUTE:
+        config = wb_settings.minimax_config(ACCOUNTS_DIR)
+        realm_host[CURRENT_REALM] = urllib.parse.urlsplit(wb_minimax.CHAT_HOSTS[config["region"]]).netloc
+    log("realm      : %s" % (("%s (%s)" % (CURRENT_REALM, realm_host[CURRENT_REALM]))
+                            if CURRENT_REALM in realm_host else CURRENT_REALM))
     if wb_identity.CN_CHAT_BASE != wb_identity.CN_CHAT_BASE_DEFAULT:
         log("cn upstream: %s (WB_CN_CHAT_UPSTREAM)" % wb_identity.CN_CHAT_BASE)
     elif wb_identity.CN_CHAT_BASE_IGNORED:
@@ -28971,6 +30738,7 @@ class GatewayServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 def _serve_forever(args):
+    global USAGE_BOARD
     try:
         server = GatewayServer((args.host, args.port), Handler)
     except OSError as exc:
@@ -29003,10 +30771,14 @@ def _serve_forever(args):
     # stores a raw pointer, so a collected callback would crash on close.
     _ctrl_handler = install_console_close_handler()
     try:
+        USAGE_BOARD = _start_usage_board()
         server.serve_forever()
     except KeyboardInterrupt:
         log("bye")
     finally:
+        if USAGE_BOARD is not None:
+            USAGE_BOARD.close()
+            USAGE_BOARD = None
         try:
             server.server_close()
         except Exception:

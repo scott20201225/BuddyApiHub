@@ -49,6 +49,11 @@ PROFILE_PATH = "/console/account"
 WEB_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
 DAILY_CHAT_MODEL = "deepseek-v4.1-flash"
+#: 上游以 ``free`` 命名、但可能缺席定价目录的已确认零成本模型基线；
+#: 由 ``wb_proxy.free_models_by_realm()`` 在目录未标非零价格时纳入免费名单，
+#: 任意 ``*free`` 名称不行。账号层本身只认 ``self.free_models``，保证目录
+#: 显式标价收费时能按区域回收免费豁免。
+CONFIRMED_FREE_MODEL_IDS = frozenset({"hy4flash-free", "hy4free"})
 DAILY_CHAT_WEB_PROMPT = "Hi"
 #: 网页通道一轮最多等多久（秒）。实测一次「Hi」十几秒就跑完，留足余量。
 #: 没配 settings 的账号（如单测里手工构造的）用它兜底。
@@ -117,6 +122,8 @@ WEB_LIVE_REGISTRY_MAX = 128
 #: 收尾不能依赖那个卡住的线程本身。
 _WEB_LIVE = {}
 _WEB_LIVE_LOCK = threading.Lock()
+# Serialize Buddy check-in requests from both the scheduler and the account page.
+_BUDDY_CHECKIN_LOCK = threading.Lock()
 
 
 def web_live_register(uid, conversation, model=""):
@@ -558,6 +565,28 @@ def jwt_uid(token):
 def jwt_issuer(token):
     return str(_jwt_claims(token).get("iss") or "")
 
+
+def sanitize_header_value(value):
+    """Return a header-safe value or an empty string.
+
+    Device tokens are imported from user files and may contain a newline or a
+    non-ASCII character. Passing those to ``http.client`` raises
+    UnicodeEncodeError (or lets a newline split the header), so a malformed
+    value must degrade to "no device token" instead of breaking every request.
+    The account file is left untouched so a later corrected token can be used.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return ""
+    if "\r" in text or "\n" in text:
+        return ""
+    return text
+
+
 def normalize_epoch(value):
     try:
         number = float(value)
@@ -622,6 +651,27 @@ def is_free_cap_model(realm, model):
 #: DeductionEndTime 落在 2034/2035 年，而真实包周期是 14 天或 1 个月。超过
 #: 这个天数就按「不过期」处理，不再参与到期倒计时与临期判定。
 EXPIRY_SENTINEL_DAYS = 730
+#: 一个月度计费周期的合法跨度（含 28/29/31 天的自然月与时区余量）。免费套餐
+#: 与个人体验版的 CycleStartTime/CycleEndTime 就是这个形状：月底重置，但
+#: DeductionEndTime 远在几年后，所以被标成 no_expiry。
+MONTHLY_CYCLE_MIN_DAYS = 20.0
+MONTHLY_CYCLE_MAX_DAYS = 45.0
+
+
+def _package_time_epoch(value):
+    """Parse an upstream package timestamp into a local epoch, or None.
+
+    The upstream uses ``YYYY-MM-DD HH:MM:SS`` (occasionally with a ``T``).
+    Only used for the cycle-reset heuristic; a malformed value is simply
+    "unknown", never an error.
+    """
+    text = str(value or "").replace("T", " ")[:19]
+    if not text:
+        return None
+    try:
+        return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+    except (OverflowError, ValueError):
+        return None
 
 
 def deduction_end_text(acc):
@@ -1225,6 +1275,11 @@ class Account(object):
         # be written off get spent first. Resolved from the global setting by
         # AccountPool.apply_expiring_window(); 0 disables the preference.
         self.expiring_window_days = 0
+        # Monthly-reset packages are `no_expiry` (their credits never lapse),
+        # but some operators want the monthly allowance spent before it rolls
+        # over. This opt-in is off by default so dispatch behaviour is
+        # unchanged until it is explicitly enabled.
+        self.expiring_include_cycle_reset = False
         # Daily token guard: an account that already burned this many tokens
         # today stops being handed out, so a client that would burn the rest
         # of the day's quota rotates to another account instead of hitting
@@ -1609,6 +1664,33 @@ class Account(object):
                 credits["remain_percent"] = "%.1f%%" % (remain / size * 100.0)
                 credits["used_percent"] = "%.1f%%" % (min(used, size) / size * 100.0)
 
+    def _expiry_days(self, package):
+        """Days until this package lapses, or None when it cannot be judged.
+
+        Normal packages use `days_left`. `no_expiry` packages are normally
+        skipped, but when the monthly-reset opt-in is on, a package the
+        builder marked `cycle_reset` uses the days until its billing cycle
+        ends instead. Enterprise quota is always skipped: its cycle resets the
+        allowance rather than voiding credits.
+        """
+        if not isinstance(package, dict):
+            return None
+        if package.get("package_code") == "enterprise":
+            return None
+        if package.get("is_expired"):
+            return None
+        if package.get("no_expiry"):
+            if not getattr(self, "expiring_include_cycle_reset", False):
+                return None
+            if not package.get("cycle_reset"):
+                return None
+            days = package.get("cycle_reset_days_left")
+        else:
+            days = package.get("days_left")
+        if not isinstance(days, (int, float)) or days < 0:
+            return None
+        return float(days)
+
     def soonest_expiring_days(self):
         """Days until the earliest credit package that still has credits left.
 
@@ -1622,31 +1704,24 @@ class Account(object):
         make those accounts look permanently "about to lapse" - the free plan
         would even look urgent at every month end, when its billing cycle rolls
         over but its credits keep working.
+
+        Monthly-reset packages can opt in through
+        `expiring_include_cycle_reset`; then their billing-cycle end becomes
+        the deadline, because unused allowance is written off at the reset.
         """
         credits = self.credits
         if not isinstance(credits, dict):
             return None
         soonest = None
         for package in (credits.get("packages") or []):
-            if not isinstance(package, dict):
+            days = self._expiry_days(package)
+            if days is None:
                 continue
-            # `no_expiry` is the general rule; the package_code check is a
-            # belt-and-braces guard for credit blobs written before the flag
-            # existed, which are still on disk until the next refresh.
-            if package.get("no_expiry"):
-                continue
-            if package.get("package_code") == "enterprise":
-                continue
-            if package.get("is_expired"):
-                continue
-            days = package.get("days_left")
             remain = package.get("remain")
-            if not isinstance(days, (int, float)) or days < 0:
-                continue
             if not isinstance(remain, (int, float)) or remain <= 0:
                 continue
             if soonest is None or days < soonest:
-                soonest = float(days)
+                soonest = days
         return soonest
 
     def soonest_expiring_remain(self):
@@ -1667,22 +1742,14 @@ class Account(object):
         soonest = None
         remain_of_soonest = None
         for package in (credits.get("packages") or []):
-            if not isinstance(package, dict):
+            days = self._expiry_days(package)
+            if days is None:
                 continue
-            if package.get("no_expiry"):
-                continue
-            if package.get("package_code") == "enterprise":
-                continue
-            if package.get("is_expired"):
-                continue
-            days = package.get("days_left")
             remain = package.get("remain")
-            if not isinstance(days, (int, float)) or days < 0:
-                continue
             if not isinstance(remain, (int, float)) or remain <= 0:
                 continue
             if soonest is None or days < soonest:
-                soonest = float(days)
+                soonest = days
                 remain_of_soonest = float(remain)
         return remain_of_soonest
 
@@ -1724,7 +1791,15 @@ class Account(object):
 
     def model_is_free(self, model):
         """True when the realm catalogue marks `model` as a free one."""
-        return bool(model) and model in (self.free_models or ())
+        if not model or not self.free_models:
+            return False
+        if model in self.free_models:
+            return True
+        low = str(model).strip().lower()
+        if not low:
+            return False
+        return any(str(entry).strip().lower() == low
+                   for entry in self.free_models)
 
     def credit_limit_reached(self):
         """True when today's counted spend reached the daily credit limit.
@@ -2224,12 +2299,12 @@ class Account(object):
         """Optional X-Device-Token: account value, then literal, then file."""
         token = str(getattr(self, "device_token", "") or "").strip()
         if token:
-            return token
+            return sanitize_header_value(token)
         directory = (getattr(self, "accounts_dir", "")
                      or (os.path.dirname(self.path) if self.path else ""))
         if not directory:
             return ""
-        return resolve_device_token(directory)
+        return sanitize_header_value(resolve_device_token(directory))
 
     def sync_nickname(self):
         """Manual web-console nickname refresh.
@@ -3115,9 +3190,10 @@ class Account(object):
             return {"ok": False, "error": "API key accounts have no checkin programme"}
         if self.is_enterprise():
             return {"ok": False, "error": "enterprise accounts do not support checkin"}
-        res = self._checkin_upstream()
-        wb_activity.record_attempt(self, wb_activity.TASK_CHECKIN, trigger, res)
-        return res
+        with _BUDDY_CHECKIN_LOCK:
+            res = self._checkin_upstream()
+            wb_activity.record_attempt(self, wb_activity.TASK_CHECKIN, trigger, res)
+            return res
 
     def _mark_checkin_done(self, state):
         """记下「今天签过了」，供 can_checkin() 的当日闸门用。
@@ -3267,6 +3343,24 @@ class Account(object):
         if not in_usage and not is_expired and remain > 0 and used > 0:
             in_usage = True
 
+        # 按月重置：免费套餐 / 体验版的抵扣截止远在几年后（no_expiry），但
+        # CycleStartTime→CycleEndTime 是一个月的计费周期，周期结束时会重新发
+        # 额度。把它单独标出来，面板可以显示「长期有效 · 每月重置」，调度也能
+        # 在显式开启后按周期结束时间参与「临期积分优先」。
+        cycle_start_str = acc.get("CycleStartTime") or ""
+        cycle_reset = False
+        cycle_reset_days_left = None
+        if no_expiry and cycle_start_str and end_time_str:
+            start_ts = _package_time_epoch(cycle_start_str)
+            end_ts = _package_time_epoch(end_time_str)
+            if start_ts is not None and end_ts is not None:
+                span_days = (end_ts - start_ts) / 86400.0
+                if MONTHLY_CYCLE_MIN_DAYS <= span_days <= MONTHLY_CYCLE_MAX_DAYS:
+                    cycle_reset = True
+                    left_days = (end_ts - time.time()) / 86400.0
+                    if left_days >= 0:
+                        cycle_reset_days_left = round(left_days, 1)
+
         return {
             "name": pkg_name,
             "package_code": pkg_code,
@@ -3282,10 +3376,12 @@ class Account(object):
             "unit": acc.get("CapacityUnit") or "credits",
             "in_usage": in_usage,
             "auto_renew": bool(acc.get("AutoRenewFlag") or acc.get("SupportAutoRenew")),
-            "cycle_start_time": acc.get("CycleStartTime") or "",
+            "cycle_start_time": cycle_start_str,
             "cycle_end_time": end_time_str,
             "expire_time": expire_time_str,
             "no_expiry": no_expiry,
+            "cycle_reset": cycle_reset,
+            "cycle_reset_days_left": cycle_reset_days_left,
             "days_left": days_left,
             "is_expired": is_expired,
             "status": acc.get("Status", 0),
@@ -4323,12 +4419,30 @@ class CreditsRefresher(threading.Thread):
     refresh age settles a little above the TTL. That is the intended trade:
     the preference is measured in days, so a few extra hours of drift is worth
     far less than the calls it saves.
+
+    The first tick after a start is the one exception to the half-hour rhythm:
+    it fires after FIRST_TICK_DELAY (20s) instead of a full interval, because a
+    restart would otherwise serve a stale on-disk snapshot for the whole first
+    tick. One refresh of a CN account is 3-6 billing requests in the normal case
+    (summary + free/paid package pages + check-in probe), not a single call, so
+    each process start spends roughly one extra refresh's worth. The
+    steady-state cap of 48 refreshes a day is unchanged; a deployment that
+    restarts often should read this constant as "restart frequency buys billing
+    calls", not as a free change.
     """
 
-    def __init__(self, pool, interval_seconds=1800):
+    def __init__(self, pool, interval_seconds=1800, warm_start=None, warm_gap=2.0):
         super().__init__(daemon=True, name="credits-refresher")
         self.pool = pool
         self.interval_seconds = max(60.0, float(interval_seconds))
+        # 启动后第一轮刷全部账号，而不是只刷一个。余额是调度与保留线的输入，
+        # 而重启时内存里只有磁盘上那份可能几小时前的快照；只刷一个账号意味着
+        # 其余账号仍按旧余额放行请求。整个过程跑在本线程里，服务不等它。
+        if warm_start is None:
+            raw = os.environ.get("WB_CREDITS_WARM_START", "1").strip().lower()
+            warm_start = raw not in ("0", "false", "no", "off")
+        self.warm_start = bool(warm_start)
+        self.warm_gap = max(0.0, float(warm_gap))
         self.last_run = None
         self.last_uid = None
         self.last_error = None
@@ -4392,6 +4506,33 @@ class CreditsRefresher(threading.Thread):
                 chosen, chosen_age = account, age
         return chosen
 
+    def _refresh_account(self, account, now=None):
+        """Refresh one account and record the outcome; returns its uid or None."""
+        try:
+            result = account.fetch_credits()
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = (result or {}).get("error") or "unknown error"
+            self._parked[account.uid] = \
+                (time.time() if now is None else now) + self._failed_cooldown
+            self.last_error = str(error)
+            self.log("刷新 %s 积分失败，暂缓一小时: %s"
+                     % (account.uid[:8], error))
+            return None
+        self.last_run = time.time() if now is None else now
+        self.last_uid = account.uid
+        self.last_error = None
+        self.log("已刷新 %s 的积分（%s）"
+                 % (account.uid[:8], (account.credits or {}).get("updated_iso")))
+        tier = result.get("tier") if isinstance(result, dict) else None
+        if isinstance(tier, dict):
+            self.log("已读取 %s 的账号档位：%s%s"
+                     % (account.uid[:8],
+                        "付费" if tier.get("paid") else "免费",
+                        (" · " + tier["package"]) if tier.get("package") else ""))
+        return account.uid
+
     def refresh_once(self, now=None):
         """Refresh one stale account; returns its uid, or None when none was due."""
         ttl = self.ttl_seconds()
@@ -4401,39 +4542,74 @@ class CreditsRefresher(threading.Thread):
             account = self.stalest_account(ttl, now=now)
             if account is None:
                 return None
-            try:
-                result = account.fetch_credits()
-            except Exception as exc:
-                result = {"ok": False, "error": str(exc)}
-            if not isinstance(result, dict) or not result.get("ok"):
-                error = (result or {}).get("error") or "unknown error"
-                self._parked[account.uid] = \
-                    (time.time() if now is None else now) + self._failed_cooldown
-                self.last_error = str(error)
-                self.log("刷新 %s 积分失败，暂缓一小时: %s"
-                         % (account.uid[:8], error))
-                return None
-            self.last_run = time.time() if now is None else now
-            self.last_uid = account.uid
-            self.last_error = None
-            self.log("已刷新 %s 的积分（%s）"
-                     % (account.uid[:8], (account.credits or {}).get("updated_iso")))
-            tier = result.get("tier") if isinstance(result, dict) else None
-            if isinstance(tier, dict):
-                self.log("已读取 %s 的账号档位：%s%s"
-                         % (account.uid[:8],
-                            "付费" if tier.get("paid") else "免费",
-                            (" · " + tier["package"]) if tier.get("package") else ""))
-            return account.uid
+            return self._refresh_account(account, now=now)
+
+    def warm_sweep(self, now=None):
+        """Refresh every eligible account once, paced; returns how many ran.
+
+        Runs on the refresher thread, so the server keeps serving while the
+        balances catch up. Without it the first tick fixes one account and the
+        rest keep the on-disk snapshot until their turn comes - hours later on
+        a larger pool - while the reserve guard reads those stale numbers.
+        """
+        if not self.warm_start:
+            return 0
+        with self.pool._lock:
+            accounts = [a for a in self.pool.accounts
+                        if a.enabled and a.access_token]
+        stamp = time.time() if now is None else now
+        done = 0
+        for index, account in enumerate(accounts):
+            if self._stop_event.is_set():
+                break
+            if index and self.warm_gap > 0:
+                # 可中断等待：停止信号在间隔里到达时不要再发下一个请求。
+                if self._stop_event.wait(timeout=self.warm_gap):
+                    break
+            if self._stop_event.is_set():
+                break
+            if self._parked.get(account.uid, 0) > stamp:
+                continue
+            self._refresh_account(account, now=now)
+            done += 1
+        self.log("启动预热：已刷新 %d/%d 个账号" % (done, len(accounts)))
+        return done
+
+    #: 启动后第一次 tick 的等待时间。
+    #:
+    #: 用短等待而不是「立刻刷」：`refresh_once()` 会同步打上游计费接口
+    #: （summary 超时 15 秒、CN 详细路径还有 30 秒的 fallback），放在进程启动
+    #: 的第一瞬间会和登录、面板首屏抢同一条出口。20 秒只是把这次调用从「进程刚
+    #: 起来的那一刻」挪开一点，它**并不**与启动阶段的所有一次性工作完全错开——
+    #: 调度器的初次巡检在 t≈10s 开始，更新检查器在 t≈30s，都可能与这一轮重叠。
+    #: 重叠本身是安全的（`fetch_credits()` 有 `_credits_lock`，同一账号不会并发
+    #: 打上游），代价只是某些启动方式下可能多一次计费请求。
+    #:
+    #: 调用方（wb_proxy 的 _bootstrap_runtime）已经同步跑完 POOL.load() 和
+    #: SCHEDULER.start()，所以这里不需要靠等待来规避「池子还没填好」的竞态。
+    FIRST_TICK_DELAY = 20.0
 
     def run(self):
+        # 第一轮用最短延迟：重启后磁盘上的快照可能已经超过 TTL，等满一个
+        # interval_seconds 就意味着用户要盯着昨天（甚至前天）的数字半小时。
+        delay = self.FIRST_TICK_DELAY
+        warmed = False
         while not self._stop_event.is_set():
-            self._wake.wait(timeout=self.interval_seconds)
+            self._wake.wait(timeout=delay)
+            delay = self.interval_seconds
             if self._stop_event.is_set():
                 break
             self._wake.clear()
             try:
-                self.refresh_once()
+                # 首次 tick 刷全部账号；关闭预热时保留旧的首轮单账号刷新，
+                # 否则关闭预热会连原来的第一次刷新都跳过。
+                # 整个过程只在本线程里跑，服务不等它完成。
+                if not warmed and self.warm_start:
+                    warmed = True
+                    self.warm_sweep()
+                else:
+                    warmed = True
+                    self.refresh_once()
             except Exception as exc:
                 self.last_error = str(exc)
                 self.log("刷新循环异常: %s" % exc)
@@ -4841,7 +5017,7 @@ class AccountPool(object):
                         free_models.get(account.realm) or ())
         return values
 
-    def apply_expiring_window(self, values=None):
+    def apply_expiring_window(self, values=None, include_values=None):
         """Re-resolve the expiring-credits window for every account.
 
         Same shape as apply_reserve_credits(): settings.json holds the window
@@ -4849,14 +5025,23 @@ class AccountPool(object):
         request path needs no extra settings lookup. The window is a dispatch
         preference, not a guard: it never makes an account unavailable, it
         only decides who is handed out first.
+
+        `include_values` is the monthly-reset opt-in
+        (`expiring_include_cycle_reset`), same per-realm shape. It defaults to
+        off; tests that only exercise the window can omit it.
         """
         import wb_settings
 
         if values is None:
             values = wb_settings.limit_values(self.dir, "expiring_window_days")
+        if include_values is None:
+            include_values = wb_settings.limit_values(
+                self.dir, "expiring_include_cycle_reset")
         with self._lock:
             for account in self.accounts:
                 account.expiring_window_days = _realm_limit(values, account.realm)
+                account.expiring_include_cycle_reset = bool(
+                    _realm_limit(include_values, account.realm))
         return values
 
     def apply_remaining_weights(self, weights):

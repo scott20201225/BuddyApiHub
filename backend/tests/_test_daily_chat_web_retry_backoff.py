@@ -81,11 +81,16 @@ class RetryBackoffTests(unittest.TestCase):
 
     def test_create_failures_sleep_between_rounds(self):
         acc = make_account("create")
-        sleeps, rounds, res = self.run_rounds(acc, [CREATE_FAIL] * 3)
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
+        sleeps, rounds, res = self.run_rounds(acc, [CREATE_FAIL] * expected)
         self.assertFalse(res["ok"])
-        # 自动模式只有一个候选 = 两轮（第二轮留给「会话只是慢」）。
-        self.assertEqual(len(rounds), wb_accounts.WEB_MIN_ROUNDS)
-        self.assertEqual(sleeps, [5.0])
+        self.assertEqual(len(rounds), expected)
+        # 轮数跟着实时目录的免费模型数走（目录漂移会变多），睡眠序列按
+        # 生产公式推，不硬编码——硬编码 3 项在上游加模型后必然越界。
+        self.assertEqual(sleeps,
+                         [wb_accounts.web_retry_backoff(i)
+                          for i in range(expected - 1)])
 
     def test_backoff_doubles_and_stops_at_the_cap(self):
         acc = make_account("capped", rounds=5)
@@ -102,7 +107,9 @@ class RetryBackoffTests(unittest.TestCase):
     def test_turn_failures_do_not_sleep(self):
         # 跑过 turn 的轮次已经用等待预算付过账了，不该再睡一次。
         acc = make_account("turn")
-        sleeps, _rounds, res = self.run_rounds(acc, [TURN_FAIL] * 3)
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
+        sleeps, _rounds, res = self.run_rounds(acc, [TURN_FAIL] * expected)
         self.assertFalse(res["ok"])
         self.assertEqual(sleeps, [])
 
@@ -110,7 +117,9 @@ class RetryBackoffTests(unittest.TestCase):
         # 旧调用方 / 测试桩返回的结果里没有 phase：按「已跑到 turn」处理。
         acc = make_account("legacy")
         legacy = {"ok": False, "retryable": True}
-        sleeps, _rounds, res = self.run_rounds(acc, [legacy] * 3)
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
+        sleeps, _rounds, res = self.run_rounds(acc, [legacy] * expected)
         self.assertFalse(res["ok"])
         self.assertEqual(sleeps, [])
 
@@ -123,10 +132,22 @@ class RetryBackoffTests(unittest.TestCase):
         self.assertEqual(len(rounds), 1)
         self.assertEqual(sleeps, [])
 
+    def test_credit_rejection_switches_to_the_next_candidate(self):
+        acc = make_account("credit-reject", models=["deepseek-v4.1-flash", "hy3"])
+        reject = {"ok": False, "error": "code=14018 msg=credits exhausted",
+                  "retryable": True, "phase": "create"}
+        sleeps, rounds, res = self.run_rounds(acc, [reject, {"ok": True}])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(rounds), 2)
+        self.assertEqual(res.get("models_tried"), ["deepseek-v4.1-flash", "hy3"])
+        self.assertEqual(sleeps, [5.0])
+
     def test_zero_base_disables_the_backoff(self):
         acc = make_account("disabled")
-        sleeps, rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * 3, base=0.0)
-        self.assertEqual(len(rounds), wb_accounts.WEB_MIN_ROUNDS)
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
+        sleeps, rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * expected, base=0.0)
+        self.assertEqual(len(rounds), expected)
         self.assertEqual(sleeps, [])
 
     def test_model_fallback_rounds_also_back_off(self):
@@ -155,26 +176,36 @@ class RetryBackoffSettingTests(unittest.TestCase):
 
     def test_setting_overrides_the_builtin_default(self):
         acc = make_account("setting-2")
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
         wb_settings.set_daily_chat_web_retry_backoff(
             os.path.dirname(acc.path), 2)
-        sleeps, _rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * 3)
-        self.assertEqual(sleeps, [2.0])
+        sleeps, _rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * expected)
+        self.assertEqual(sleeps,
+                         [wb_accounts.web_retry_backoff(i, base=2.0)
+                          for i in range(expected - 1)])
 
     def test_setting_zero_disables_the_backoff(self):
         acc = make_account("setting-0")
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
         wb_settings.set_daily_chat_web_retry_backoff(
             os.path.dirname(acc.path), 0)
-        sleeps, rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * 3)
-        self.assertEqual(len(rounds), wb_accounts.WEB_MIN_ROUNDS)
+        sleeps, rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * expected)
+        self.assertEqual(len(rounds), expected)
         self.assertEqual(sleeps, [])
 
     def test_setting_larger_than_the_cap_is_not_clamped_away(self):
         # 单次上限取 max(30, base)，否则操作者把基数调大后会被悄悄压回去。
         acc = make_account("setting-40")
+        expected = max(wb_accounts.WEB_MIN_ROUNDS,
+                       len(acc.daily_chat_candidates()))
         wb_settings.set_daily_chat_web_retry_backoff(
             os.path.dirname(acc.path), 40)
-        sleeps, _rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * 3)
-        self.assertEqual(sleeps, [40.0])
+        sleeps, _rounds, _res = self.run_rounds(acc, [CREATE_FAIL] * expected)
+        self.assertEqual(sleeps,
+                         [wb_accounts.web_retry_backoff(i, base=40.0)
+                          for i in range(expected - 1)])
 
     def test_unset_setting_falls_back_to_the_builtin_default(self):
         acc = make_account("setting-unset")

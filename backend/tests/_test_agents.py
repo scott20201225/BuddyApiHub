@@ -132,6 +132,54 @@ check("inline flow parent expanded",
       "providers:\n  a: 1\n" in t and 'wb-proxy: {"x": 1}' in t, repr(t))
 
 # ---------------------------------------------------------------------------
+# YAML flow-mapping refs (DSH writes refs: as a multi-line { ... } block)
+# ---------------------------------------------------------------------------
+
+print()
+print("[5b] yaml_refs_upsert: flow mapping { ... } (DSH's credentials format)")
+
+FM = "refs:\n  {\n    AAA: 'v1',\n    BBB: 'v2'\n  }\n"
+
+r = A.yaml_refs_upsert(FM, "NEW_KEY", "new-val")
+check("new key inserted inside flow map", "NEW_KEY: new-val" in r, repr(r))
+check("inserted before closing brace",
+      r.index("NEW_KEY") < r.index("}"), repr(r))
+check("previous entry gets trailing comma",
+      "'v2'," in r or "BBB: 'v2'," in r, repr(r))
+check("original keys preserved",
+      "AAA: 'v1'" in r and "BBB: 'v2'" in r, repr(r))
+
+r2 = A.yaml_refs_upsert(FM, "AAA", "updated")
+check("existing key replaced in flow map", "AAA: updated" in r2, repr(r2))
+check("replacement keeps trailing comma (not last entry)",
+      "AAA: updated," in r2, repr(r2))
+check("other entries untouched", "BBB: 'v2'" in r2, repr(r2))
+
+r3 = A.yaml_refs_upsert(FM, "BBB", "upd2")
+check("last entry replaced without forced comma",
+      "BBB: upd2\n" in r3, repr(r3))
+
+fm_ml = "refs:\n  {\n    LONG: 'line1\n      line2',\n    SHORT: 's'\n  }\n"
+r4 = A.yaml_refs_upsert(fm_ml, "LONG", "replaced")
+check("multi-line value replaced as one entry",
+      "LONG: replaced," in r4 and "line2" not in r4, repr(r4))
+check("multi-line replacement keeps comma (not last)",
+      "LONG: replaced," in r4, repr(r4))
+
+r5 = A.yaml_refs_upsert(fm_ml, "NEW2", "x2")
+check("insert into flow map with multi-line sibling",
+      "NEW2: x2" in r5, repr(r5))
+check("multi-line sibling gets comma on its real last line",
+      "line2'," in r5, repr(r5))
+
+print()
+print("[5c] yaml_refs_upsert: block mapping still works after flow-map support")
+
+r6 = A.yaml_refs_upsert("refs:\n  KEEP: v\n", "ADD", "a-1")
+check("block-style insert unchanged",
+      "KEEP: v" in r6 and "ADD: a-1" in r6, repr(r6))
+
+# ---------------------------------------------------------------------------
 # TOML editor
 # ---------------------------------------------------------------------------
 
@@ -668,7 +716,13 @@ class MockHandler:
     def _agents_resolve_key(self, payload, warnings):
         return "mock-key-123"
 
-    def _agents_models(self):
+    # apply 现在先问 _agents_realm() 该用哪个出口取目录（见
+    # tests/_test_agents_realm.py）。这个假 handler 不跑真实判定，固定回 cn，
+    # 与它下面固定的模型清单保持一致。
+    def _agents_realm(self, payload=None):
+        return "cn"
+
+    def _agents_models(self, realm=None):
         return [{"id": "model-fallback-1", "context_window": 128000},
                 {"id": "model-fallback-2", "context_window": 32000}]
 
@@ -683,10 +737,14 @@ class MockHandler:
 # Patch integrate and restore targets to use our isolated home10
 orig_integrate = A.integrate
 orig_restore = A.restore
+orig_accounts_dir26 = wb_proxy.ACCOUNTS_DIR
+orig_pool26 = wb_proxy.POOL
 A.integrate = lambda acct, cid, base_url, key, model=None, models=None, home=None: \
     orig_integrate(acct10, cid, base_url, key, model=model, models=models, home=home10)
 A.restore = lambda acct, cid, home=None: \
     orig_restore(acct10, cid, home=home10)
+wb_proxy.ACCOUNTS_DIR = acct10
+wb_proxy.POOL = None
 
 try:
     handler = MockHandler(acct10, home10)
@@ -705,7 +763,7 @@ try:
         cfg_data = json.load(fh)
     wb_prov = (cfg_data.get("provider") or {}).get("wb-proxy") or {}
     check("opencode models populated from catalog fallback",
-          "model-fallback-1" in (wb_prov.get("models") or {}), wb_prov)
+          "wb-cn/model-fallback-1" in (wb_prov.get("models") or {}), wb_prov)
 
     # Test 2: Frontend restore format (sends client_id)
     restore_payload_frontend = {"client_id": "opencode"}
@@ -725,6 +783,8 @@ try:
 finally:
     A.integrate = orig_integrate
     A.restore = orig_restore
+    wb_proxy.ACCOUNTS_DIR = orig_accounts_dir26
+    wb_proxy.POOL = orig_pool26
 
 print()
 print("[27] rollback restores a pre-existing file from its backup (NameError regression)")
@@ -967,6 +1027,99 @@ check("top-level keys survive the cleanup",
       'model_provider = "wb-proxy"' in codex_out and 'model = "m1"' in codex_out,
       codex_out)
 shutil.rmtree(seed_dir, ignore_errors=True)
+
+print()
+print("[32] _handle_agents_apply filters intl Pro Only fallback by enabled intl paid account")
+import wb_accounts
+home32 = tempfile.mkdtemp(prefix="wb-agents-home32-")
+acct32 = tempfile.mkdtemp(prefix="wb-agents-acct32-")
+orig_integrate32 = A.integrate
+orig_restore32 = A.restore
+orig_accounts_dir32 = P.ACCOUNTS_DIR
+orig_pool32 = P.POOL
+
+class _FakePool32:
+    def __init__(self, accounts):
+        self.accounts = accounts
+
+class _ProFallbackHandler32:
+    def __init__(self, realm="intl"):
+        self.realm = realm
+        self.response = None
+    def _agents_resolve_key(self, payload, warnings):
+        return "sk-test-32"
+    def _agents_realm(self, payload=None):
+        return (payload or {}).get("realm") or self.realm
+    def _agents_models(self, realm=None):
+        if realm == "intl":
+            return [
+                {"id": "intl-free", "context_window": 128000},
+                {"id": "intl-pro", "context_window": 200000,
+                 "entitlement": {"source": "catalog", "required": "standard"}},
+            ]
+        return [
+            {"id": "cn-base", "context_window": 128000},
+            {"id": "cn-tagged", "context_window": 128000,
+             "entitlement": {"source": "catalog", "required": "standard"}},
+        ]
+    def _json(self, code, obj):
+        self.response = (code, obj)
+        return (code, obj)
+    def _error(self, code, msg, typ=""):
+        self.response = (code, {"error": msg, "type": typ})
+        return (code, {"error": msg})
+
+A.integrate = lambda acct, cid, base_url, key, model=None, models=None, home=None: \
+    orig_integrate(acct32, cid, base_url, key, model=model, models=models, home=home32)
+A.restore = lambda acct, cid, home=None: \
+    orig_restore(acct32, cid, home=home32)
+P.ACCOUNTS_DIR = acct32
+try:
+    opencode32 = os.path.join(home32, ".config", "opencode", "opencode.json")
+    def _applied_models(realm_val, accounts_list):
+        P.POOL = _FakePool32(accounts_list)
+        h = _ProFallbackHandler32(realm=realm_val)
+        code32, res32 = P.Handler._handle_agents_apply(h, {
+            "client_id": "opencode",
+            "base_url": "http://127.0.0.1:8788/v1",
+            "key_id": "",
+            "realm": realm_val,
+        })
+        assert code32 == 200, (code32, res32)
+        with open(opencode32, "r", encoding="utf-8") as fh:
+            cfg32 = json.load(fh)
+        return set(((cfg32.get("provider") or {}).get("wb-proxy") or {}).get("models") or {})
+
+    free_intl = wb_accounts.Account({"uid": "f1", "realm": "intl", "accessToken": "t",
+                                     "enabled": True, "tier": {"paid": False}})
+    disabled_pro_intl = wb_accounts.Account({"uid": "p0", "realm": "intl", "accessToken": "t",
+                                             "enabled": False, "tier": {"paid": True}})
+    pro_cn = wb_accounts.Account({"uid": "pcn", "realm": "cn", "accessToken": "t",
+                                  "enabled": True, "tier": {"paid": True}})
+    pro_intl_tier = wb_accounts.Account({"uid": "p1", "realm": "intl", "accessToken": "t",
+                                         "enabled": True, "tier": {"paid": True}})
+    pro_intl_legacy = wb_accounts.Account({"uid": "p2", "realm": "intl", "accessToken": "t",
+                                           "enabled": True, "credits": {"is_paid_user": True}})
+
+    m_free = _applied_models("intl", [free_intl, disabled_pro_intl, pro_cn])
+    check("intl fallback omits Pro Only without an enabled intl paid account",
+          m_free == {"wb-intl/intl-free"}, m_free)
+    m_tier = _applied_models("intl", [free_intl, pro_intl_tier])
+    check("intl fallback includes Pro Only with enabled intl tier.paid account",
+          m_tier == {"wb-intl/intl-free", "wb-intl/intl-pro"}, m_tier)
+    m_legacy = _applied_models("intl", [pro_intl_legacy])
+    check("intl fallback includes Pro Only with enabled intl credits.is_paid_user account",
+          m_legacy == {"wb-intl/intl-free", "wb-intl/intl-pro"}, m_legacy)
+    m_cn = _applied_models("cn", [])
+    check("cn fallback keeps all models by default",
+          m_cn == {"wb-cn/cn-base", "wb-cn/cn-tagged"}, m_cn)
+finally:
+    A.integrate = orig_integrate32
+    A.restore = orig_restore32
+    P.ACCOUNTS_DIR = orig_accounts_dir32
+    P.POOL = orig_pool32
+    shutil.rmtree(home32, ignore_errors=True)
+    shutil.rmtree(acct32, ignore_errors=True)
 
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

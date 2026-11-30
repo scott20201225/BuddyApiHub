@@ -23,8 +23,8 @@ function check(ok, msg){ assert.ok(ok, msg); checks += 1; }
 
 // 1. 独立入口
 check(html.includes('onclick="openApiKeyModal()"'), '账号区应有独立的 + API Key 按钮');
-check(/openLoginModal\(\)">添加<\/button>\s*\n\s*<!--[\s\S]*?-->\s*\n\s*<button class="sec" onclick="openApiKeyModal\(\)">/.test(html),
-      'API Key 按钮应紧跟在 OAuth 添加按钮之后');
+check(/addChannelAccount\(\)">添加账号<\/button>\s*<button[^>]*id="workbuddyAddApiKey"[^>]*onclick="openApiKeyModal\(\)">/.test(html),
+      'WorkBuddy 的 API Key 入口应与统一的添加账号按钮并排');
 
 // 2. 弹窗结构
 for(const id of ['apiKeyModal', 'apiKeyInput', 'apiKeyNickname', 'apiKeyModalMsg', 'btnApiKeyCommit']){
@@ -54,8 +54,11 @@ check(/Authorization: Bearer/.test(html), 'cURL 示例应展示 Bearer 鉴权');
 // 4. 账号行
 check(html.includes("a.apiKey"), '账号行应读 a.apiKey');
 check(html.includes('a.credentialMask'), '悬停提示应显示脱敏凭证');
-check(/a\.apiKey \? ''[\s\S]{0,200}toggleAccountTasks/.test(html),
-      'API Key 账号不应渲染「任务开/关」开关（没有个人成长体系）');
+// 工作台重排（2026-11）：任务开关不在行内，收进行尾「⋯」菜单；API Key 账号两处都不给。
+check(/!a\.apiKey && a\.tasksEnabled[\s\S]{0,200}toggleAccountTasks/.test(html),
+      '账号行的「任务开」标签：API Key 账号不渲染（没有个人成长体系）');
+check(/isKey \? '' : item\(a\.tasksEnabled \? '任务开' : '任务关', 'toggleAccountTasks\(/.test(html),
+      '「⋯」菜单里 API Key 账号不应出现任务开关项');
 
 // 5. 三语文案
 const EN = {
@@ -80,14 +83,24 @@ const pickerList = {innerHTML: ''};
 const fakeDocument = {getElementById: id => id === 'editKeyAccountList_0' ? pickerList : null};
 const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 const picker = new Function('API_KEY_ROWS', 'document', 'window', 'esc', 'updateKeyAccountSummary',
+  'API_TEXT_CHANNELS', 'realmLabel',
   html.slice(pickerStart, pickerEnd) + '\nreturn renderKeyPickers;')(
     [{accounts: ['uid-123']}], fakeDocument,
-    {ACCOUNTS: [{uid: 'uid-123', nickname: 'Alice', note: '<VIP>', realm: 'cn'}]},
-    escapeHtml, () => {});
+    {ACCOUNTS: [{uid: 'uid-123', nickname: 'Alice', note: '<VIP>', realm: 'cn'}],
+     REALM_OPTIONS: ['intl', 'cn', 'codearts'],
+     CODEARTS_OVERVIEW: {accounts: [
+       {uid: 'ca-456', nickname: 'CodeArts Bob', note: '<CA>'},
+     ]}, API_CHANNEL_ACCOUNTS: {deepseek: [{uid: 'ds-789', name: 'DeepSeek Carol'}]}},
+    escapeHtml, () => {}, ['zhipu', 'deepseek'], realm => ({deepseek:'DeepSeek API'})[realm]);
 picker(0).then(() => {
   check(pickerList.innerHTML.includes('&lt;VIP>'), '备注应安全显示');
   check(pickerList.innerHTML.includes('data-search="alice · &lt;vip>'), '备注应进入搜索文本');
   check(pickerList.innerHTML.includes('value="uid-123" checked'), '选择仍以 UID 保存');
+  check(pickerList.innerHTML.includes('value="ca-456"'), 'CodeArts 账号应出现在允许账号列表');
+  check(pickerList.innerHTML.includes('CodeArts Bob'), 'CodeArts 账号应显示昵称');
+  check(pickerList.innerHTML.includes('data-group="CodeArts"'), 'CodeArts 账号应可按组筛选');
+  check(pickerList.innerHTML.includes('value="ds-789"') && pickerList.innerHTML.includes('data-group="DeepSeek API"'),
+        'DeepSeek 账号应出现在允许账号列表并可按组筛选');
 }).catch(err => { console.error(err); process.exitCode = 1; });
 
 console.log('OK ' + checks + ' checks');

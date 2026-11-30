@@ -25,22 +25,31 @@ const script = dashboardScript();
 
 /* ---- 1. 结构：账号有了自己的主菜单 ---------------------------------- */
 
-assert.ok(/id="btnNavAccounts"[^>]*onclick="switchMainTab\('accounts'\)"/.test(html),
-  '顶部导航应有「账号」菜单，并指向 switchMainTab(\'accounts\')');
+// 侧栏的「账号」入口走 nextGo()（切页 + 同步壳的高亮），最终落到 switchMainTab('accounts')。
+assert.ok(/data-next-tab="accounts" onclick="nextGo\('accounts'\)"/.test(html),
+  '侧栏应有「账号」入口，并指向 nextGo(\'accounts\')');
 assert.ok(/<div id="pageAccounts" class="main-page">/.test(html),
   '缺少账号页容器 #pageAccounts.main-page');
 
 const pageGatewayAt = html.indexOf('<div id="pageGateway"');
 const pageAccountsAt = html.indexOf('<div id="pageAccounts"');
 const pageAnalyticsAt = html.indexOf('<div id="pageAnalytics"');
+const pageTasksAt = html.indexOf('<div id="pageTasks"');
+const pageMediaAt = html.indexOf('<div id="pageMedia"');
 const accountsBodyAt = html.indexOf('id="accountsBody"');
 const disabledListAt = html.indexOf('id="disabledList"');
+const activitySectionAt = html.indexOf('<section id="workbuddyActivitySection"');
 assert.ok(pageGatewayAt > 0 && pageAccountsAt > pageGatewayAt && pageAnalyticsAt > pageAccountsAt,
   '页面顺序应为 gateway → accounts → analytics');
 assert.ok(accountsBodyAt > pageAccountsAt && accountsBodyAt < pageAnalyticsAt,
   '账号列表必须在账号页里');
 assert.ok(disabledListAt > pageAccountsAt && disabledListAt < pageAnalyticsAt,
   '「当前禁用」总览必须在账号页里');
+assert.ok(pageTasksAt > 0 && pageMediaAt > pageTasksAt &&
+  activitySectionAt > pageTasksAt && activitySectionAt < pageMediaAt,
+  '「签到与活跃记录」应位于自动化页 #pageTasks 里');
+assert.ok(!html.slice(pageAccountsAt, pageTasksAt).includes('id="workbuddyActivitySection"'),
+  '账号页不该再留着「签到与活跃记录」');
 assert.ok(!html.slice(pageGatewayAt, pageAccountsAt).includes('accountsBody'),
   '网关页不该再留着账号列表');
 assert.ok(!html.slice(pageGatewayAt, pageAccountsAt).includes('disabledList'),
@@ -55,12 +64,6 @@ const names = s => s.split(',').map(x => x.trim().replace(/['"]/g, '')).filter(B
 assert.deepStrictEqual(names(headTabs[1]), names(mainTabs[1]),
   'head 的 TABS 与主脚本的 MAIN_TABS 必须一致');
 assert.ok(names(mainTabs[1]).includes('accounts'), 'accounts 必须在主标签清单里');
-
-// 切到账号页要顺手把签到记录拉起来；开关关掉（默认）时账号区就在
-// 「网关与账号」页，切到网关页同样要拉。
-assert.ok(script.includes("if(tab === 'accounts' || (!_accountsSeparateTab && tab === 'overview')){ loadActivityBoard(); }")
-  || script.includes("if(tab === 'accounts' || (!_accountsSeparateTab && tab === 'gateway')){ loadActivityBoard(); }"),
-  '切到账号页（或合并后的网关/总览页）应触发 loadActivityBoard');
 
 // 签到记录区块的骨架
 for(const id of ['activityRange', 'activityTask', 'activityResult', 'activityAccount',
@@ -95,45 +98,30 @@ for(const [zh, en] of [['签到与活跃记录', 'Check-in & activity log'],
     'DICT 里缺少「' + zh + '」的英文词条');
 }
 
-/* ---- 1b. 开关：账号是不是独立成一个页签 ----------------------------- */
+/* ---- 1b. 账号固定是独立的一页（旧的页签合并模式已删除） ------------------ */
 
-// 开关本体：勾选框 + 保存按钮
-assert.ok(/<input id="setAccountsSeparate" type="checkbox"/.test(html),
-  '设置页缺少「账号单独一页」勾选框 #setAccountsSeparate');
-assert.ok(/onclick="saveAccountsSeparateTab\(this\)"/.test(html),
-  '开关的保存按钮应接上 saveAccountsSeparateTab(this)');
-// 合并模式下三个区块要插回网关页的这个位置——拆分前它们就在这里
-assert.ok(/<span id="accountsSectionsAnchor" hidden><\/span>/.test(html),
-  '网关页缺少账号区块的合并锚点 #accountsSectionsAnchor');
-// 拆开时区块要回到账号页页头之后
-assert.ok(/<span id="accountsHomeAnchor" hidden><\/span>/.test(html),
-  '账号页缺少区块的回家锚点 #accountsHomeAnchor');
-// 页签文字要被改写，所以得有个能定位的节点，不能只留一段裸文本
-assert.ok(/<span id="navGatewayLabel">网关<\/span>/.test(html),
-  '网关页签的文字节点缺少 id，合并时改不成「网关与账号」');
-
-// 字段名必须与 wb_settings / wb_proxy 一致：写错一个字母就是「开关存了，
-// 下次打开又是老样子」这种最安静的坏法。
-assert.ok(/data\.accounts_separate_tab === true/.test(script),
-  'loadSettings 应按 accounts_separate_tab === true 判定，缺省即合并');
-assert.ok(/postJSON\('\/settings\/save', \{accounts_separate_tab: value\}\)/.test(script),
-  '保存应只 patch accounts_separate_tab 一个键');
-// 合并之后「账号」的书签不能停在内容已经不在了的空页上
-assert.ok(/if\(tab === 'accounts' && !_accountsSeparateTab\) tab = window\.__NEXT_UI__ \? 'overview' : 'gateway';/.test(script),
-  '合并模式下 ?tab=accounts 应退回「网关与账号」/总览页');
+// 「账号独立成一个页签」开关连同它那套搬家逻辑一起删除：服务端字段
+// accounts_separate_tab 仍保留，但面板不再读它，账号区块也不会再被搬去别的页。
+for(const gone of ['setAccountsSeparate', 'saveAccountsSeparateTab', 'accountsSectionsAnchor',
+                   'accountsHomeAnchor', 'applyAccountsTabLayout', '_accountsSeparateTab',
+                   'navGatewayLabel', 'accounts_separate_tab']){
+  assert.ok(!html.includes(gone), '旧的页签合并模式应已删除：' + gone);
+}
 
 /* ---- 1c. 一键切换所有出站身份 --------------------------------------- */
 
 // 按钮在账号工具栏里，紧跟「一键分配代理」
 assert.ok(/id="btnProductAll"[^>]*onclick="cycleAllProducts\(this\)"/.test(html),
   '账号工具栏缺少「一键切换所有出站身份」按钮');
-assert.ok(/一键分配代理<\/button>\s*<button class="sec" id="btnProductAll"/.test(html),
-  '按钮应排在「一键分配代理」之后');
+assert.ok(/分配代理<\/button>\s*<button class="sec" id="btnProductAll"/.test(html),
+  '按钮应排在「分配代理」之后');
 // 当前身分要有个能定位的节点，不能只留一段裸文本（否则 JS 改不动它）
 assert.ok(html.includes('<span id="productAllLabel">'), '按钮上的当前身分缺少可定位节点');
-// 批量靠「不带 uid」：带上 uid 就退化成单账号切换
-assert.ok(/postJSON\('\/accounts\/product', \{product: next\}\)/.test(script),
-  '批量切换只应提交 product，不能带 uid');
+// 作用范围由 acctScopeUids() 决定（有勾选取勾选，否则当前筛选结果），因此提交
+// 时必须带 uids 点名；不带 uids 会退化成全池切换。
+assert.ok(/postJSON\('\/accounts\/product', \{product: next, uids: list\.map\(a => a\.uid\)\}\)/
+    .test(script),
+  '批量切换应提交 product + uids 点名');
 // 身分取值与轮转顺序必须与服务端 wb_identity.VALID_PRODUCTS 一致
 assert.ok(/PRODUCT_ORDER = \['workbuddy', 'vscode', 'cli'\]/.test(script),
   '轮转顺序应与服务端身分取值一致');
@@ -181,10 +169,10 @@ try {
   api = new Function(script + `
     return {
       loadActivityBoard: loadActivityBoard,
+      refreshActivityBoardOnTasks: refreshActivityBoardOnTasks,
       renderActivityAccounts: renderActivityAccounts,
       switchMainTab: switchMainTab,
-      applyAccountsTabLayout: applyAccountsTabLayout,
-      accountsSeparateTab: accountsSeparateTab,
+      currentTab: function(){ return currentMainTab; },
       updateProductAllButton: updateProductAllButton,
       cycleAllProducts: cycleAllProducts,
       accountErrorCode: accountErrorCode,
@@ -193,10 +181,11 @@ try {
       setAccountErrorFilter: setAccountErrorFilter,
       selectFilteredAccounts: selectFilteredAccounts,
       selectedAccountsForBulk: selectedAccountsForBulk,
-      exportSelectedAccounts: exportSelectedAccounts,
-      setSelectedEnabled: setSelectedEnabled,
+      setAll: setAll,
+      exportAccounts: exportAccounts,
+      toggleAcctSelAll: toggleAcctSelAll,
       updateBatchPoolBar: updateBatchPoolBar,
-      deleteSelectedAccounts: deleteSelectedAccounts,
+      deleteAccounts: deleteAccounts,
       clearAccountSelection: clearAccountSelection,
       ACCOUNT_FILTERS: ACCOUNT_FILTERS,
       ACCOUNT_SELECTED: ACCOUNT_SELECTED,
@@ -256,8 +245,7 @@ function check(label, ok, detail){
       JSON.stringify(['a-11140', 'b-11140']),
     JSON.stringify([...api.ACCOUNT_SELECTED]));
 
-  POSTS = [];
-  window.ACCOUNTS = [
+  const SEED = () => ([
     {uid: 'a-11140', nickname: 'A', realm: 'intl', enabled: false,
      accountBanned: true,
      lastErrorDetail: '{"code":11140,"msg":"restricted"}'},
@@ -268,88 +256,115 @@ function check(label, ok, detail){
      lastError: 'HTTP 429 · code:6004'},
     {uid: 'd-cn', nickname: 'D', realm: 'cn', enabled: true,
      lastErrorDetail: '{"code":11140}'},
-  ];
-  await api.setSelectedEnabled(true, {disabled: false});
-  const enableCall = POSTS.find(p => p.url === '/accounts/set-all');
-  const enableBody = enableCall ? JSON.parse(enableCall.body) : {};
-  check('启用已选只提交勾选的 uids',
-    enableCall && enableBody.enabled === true &&
-      JSON.stringify(enableBody.uids.slice().sort()) ===
-        JSON.stringify(['a-11140', 'b-11140']),
-    JSON.stringify(POSTS));
+  ]);
+  const lastSetAll = () => {
+    const call = POSTS.filter(p => p.url === '/accounts/set-all').pop();
+    return call ? JSON.parse(call.body) : {};
+  };
+  const uidsOf = body => (body.uids || []).slice().sort();
 
+  /* 启用 / 停用 / 导出 / 删除 是同一套作用域：有勾选就是勾选的号，没有勾选
+     就是当前筛选结果。上一版把这些能力拆成四个「xx 已选」按钮，没有勾选时
+     全是灰的，什么也做不了。 */
+
+  // a) 有勾选：只作用于勾选的账号。
+  window.ACCOUNTS = SEED();
+  api.clearAccountSelection();
+  api.setAccountErrorFilter('11140');
   POSTS = [];
-  window.ACCOUNTS = [
-    {uid: 'a-11140', nickname: 'A', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastErrorDetail: '{"code":11140,"msg":"restricted"}'},
-    {uid: 'b-11140', nickname: 'B', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastError: 'HTTP 403 · code:11140'},
-    {uid: 'c-6004', nickname: 'C', realm: 'intl', enabled: true,
-     lastError: 'HTTP 429 · code:6004'},
-    {uid: 'd-cn', nickname: 'D', realm: 'cn', enabled: true,
-     lastErrorDetail: '{"code":11140}'},
-  ];
-  await api.setSelectedEnabled(false, {disabled: false});
-  const disableCall = POSTS.find(p => p.url === '/accounts/set-all');
-  const disableBody = disableCall ? JSON.parse(disableCall.body) : {};
-  check('停用已选只提交勾选的 uids',
-    disableCall && disableBody.enabled === false &&
-      JSON.stringify(disableBody.uids.slice().sort()) ===
-        JSON.stringify(['a-11140', 'b-11140']),
+  await api.setAll(true, {disabled: false});
+  check('启用：有勾选时只提交勾选的 uids',
+    lastSetAll().enabled === true &&
+      JSON.stringify(uidsOf(lastSetAll())) === JSON.stringify(['a-11140', 'b-11140']),
     JSON.stringify(POSTS));
 
+  window.ACCOUNTS = SEED();
+  POSTS = [];
+  await api.setAll(false, {disabled: false});
+  check('停用：有勾选时只提交勾选的 uids',
+    lastSetAll().enabled === false &&
+      JSON.stringify(uidsOf(lastSetAll())) === JSON.stringify(['a-11140', 'b-11140']),
+    JSON.stringify(POSTS));
+
+  // b) 没有勾选：作用于当前筛选结果（当前视图内，国内版不参与）。
+  window.ACCOUNTS = SEED();
+  api.setAccountErrorFilter('');
+  api.clearAccountSelection();
+  POSTS = [];
+  await api.setAll(true, {disabled: false});
+  check('启用：没有勾选时作用于当前筛选结果的全部账号',
+    JSON.stringify(uidsOf(lastSetAll())) ===
+      JSON.stringify(['a-11140', 'b-11140', 'c-6004']),
+    JSON.stringify(lastSetAll()));
+
+  window.ACCOUNTS = SEED();
+  api.setAccountErrorFilter('');
+  api.clearAccountSelection();
+  POSTS = [];
+  await api.setAll(false, {disabled: false});
+  check('停用：没有勾选时作用于当前筛选结果的全部账号',
+    lastSetAll().enabled === false &&
+      JSON.stringify(uidsOf(lastSetAll())) ===
+        JSON.stringify(['a-11140', 'b-11140', 'c-6004']),
+    JSON.stringify(lastSetAll()));
+
+  // c) 导出：同一套作用域。
+  window.ACCOUNTS = SEED();
+  api.clearAccountSelection();
+  api.setAccountErrorFilter('11140');
   REQUESTS = [];
-  window.ACCOUNTS = [
-    {uid: 'a-11140', nickname: 'A', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastErrorDetail: '{"code":11140,"msg":"restricted"}'},
-    {uid: 'b-11140', nickname: 'B', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastError: 'HTTP 403 · code:11140'},
-    {uid: 'c-6004', nickname: 'C', realm: 'intl', enabled: true,
-     lastError: 'HTTP 429 · code:6004'},
-    {uid: 'd-cn', nickname: 'D', realm: 'cn', enabled: true,
-     lastErrorDetail: '{"code":11140}'},
-  ];
   RESPONSE = {count: 2, accounts: window.ACCOUNTS, rows: [], total: 0};
-  await api.exportSelectedAccounts({disabled: false});
-  check('导出已选把每个勾选账号都写进 uid 查询串',
+  await api.exportAccounts({disabled: false});
+  check('导出：有勾选时只导出勾选的账号',
     REQUESTS.some(u => u.indexOf('/accounts/export?uid=a-11140&uid=b-11140') === 0),
     JSON.stringify(REQUESTS));
-  api.setAccountErrorFilter('11140');
-  window.ACCOUNTS = [
-    {uid: 'a-11140', nickname: 'A', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastErrorDetail: '{"code":11140,"msg":"restricted"}'},
-    {uid: 'b-11140', nickname: 'B', realm: 'intl', enabled: false,
-     accountBanned: true,
-     lastError: 'HTTP 403 · code:11140'},
-    {uid: 'c-6004', nickname: 'C', realm: 'intl', enabled: true,
-     lastError: 'HTTP 429 · code:6004'},
-    {uid: 'd-cn', nickname: 'D', realm: 'cn', enabled: true,
-     lastErrorDetail: '{"code":11140}'},
-  ];
 
+  window.ACCOUNTS = SEED();
+  api.clearAccountSelection();
+  api.setAccountErrorFilter('');
+  REQUESTS = [];
+  await api.exportAccounts({disabled: false});
+  check('导出：没有勾选时导出当前筛选结果的全部账号',
+    REQUESTS.some(u => u.indexOf('/accounts/export?uid=a-11140&uid=b-11140&uid=c-6004') === 0),
+    JSON.stringify(REQUESTS));
+
+  // d) 删除：同一套作用域，没有勾选时删的是整屏筛选结果。
+  window.ACCOUNTS = SEED();
   api.clearAccountSelection();
   api.setAccountErrorFilter('');
   POSTS = [];
-  await api.deleteSelectedAccounts({disabled: false});
-  check('没有勾选账号时不发删除请求', POSTS.length === 0, JSON.stringify(POSTS));
+  await api.deleteAccounts({disabled: false});
+  check('删除：没有勾选时删除当前筛选结果的全部账号',
+    POSTS.filter(p => p.url === '/accounts/delete')
+      .map(p => JSON.parse(p.body).uid).sort().join(',') ===
+        'a-11140,b-11140,c-6004',
+    JSON.stringify(POSTS));
 
+  window.ACCOUNTS = SEED();
+  api.clearAccountSelection();
   api.setAccountErrorFilter('11140');
-  api.selectFilteredAccounts({disabled: false});
   POSTS = [];
-  await api.deleteSelectedAccounts({disabled: false});
-  check('删除已选逐个走 /accounts/delete',
-    POSTS.filter(p => p.url === '/accounts/delete').length === 2 &&
+  await api.deleteAccounts({disabled: false});
+  check('删除：有勾选时只删除勾选的账号',
     POSTS.filter(p => p.url === '/accounts/delete')
       .map(p => JSON.parse(p.body).uid).sort().join(',') === 'a-11140,b-11140',
     JSON.stringify(POSTS));
   check('删除成功后清空已选状态', api.ACCOUNT_SELECTED.size === 0,
     JSON.stringify([...api.ACCOUNT_SELECTED]));
   api.ACCOUNT_FILTERS.errorCode = '';
+
+  // e) 表头全选 = 当前筛选结果全选（跨页），不是只选本页。
+  window.ACCOUNTS = SEED();
+  api.clearAccountSelection();
+  api.setAccountErrorFilter('');
+  api.toggleAcctSelAll({checked: true});
+  check('表头全选覆盖当前筛选结果的全部账号（含未显示的分页）',
+    JSON.stringify([...api.ACCOUNT_SELECTED].sort()) ===
+      JSON.stringify(['a-11140', 'b-11140', 'c-6004']),
+    JSON.stringify([...api.ACCOUNT_SELECTED]));
+  api.toggleAcctSelAll({checked: false});
+  check('表头取消全选清空筛选结果内的勾选', api.ACCOUNT_SELECTED.size === 0,
+    JSON.stringify([...api.ACCOUNT_SELECTED]));
 
   // 2a. 默认筛选：近 7 天、100 行；没有记录时给出空态而不是一张空表
   el('activityRange').value = '7d';
@@ -445,82 +460,41 @@ function check(label, ok, detail){
   check('失败后刷新按钮恢复可用', el('btnActivityRefresh').disabled === false);
   FETCH_FAILS = false;
 
-  // 2i. 切到账号页会拉起记录
+  // 2i. 切到自动化页会拉起记录，且在自动化页执行完单次打卡后仅在首页尺寸时自动刷新
   REQUESTS = [];
-  api.switchMainTab('accounts');
-  check('切到账号页触发一次读取',
+  api.switchMainTab('tasks');
+  await new Promise(r => setTimeout(r, 0));
+  check('切到自动化页触发一次读取',
     REQUESTS.some(u => u.indexOf('/activity/history') === 0), JSON.stringify(REQUESTS));
 
-  // 2j. 开关：区块在两页之间搬家，页签名与「账号」页签的显隐跟着走。
-  // 此段验证用户显式选择经典布局时的文案；默认控制台另行验证。
-  document.documentElement.removeAttribute('data-console-layout');
-  // 假 DOM 不把 HTML 解析成树（getElementById 是惰性建元素），所以这里按**运行时**
-  // 的真实结构自己搭最小场景——initPageNav() 会把页面内容整体包进 .page-nav-body，
-  // 两个锚点因此都不是页面 div 的直接子节点。踩过的坑：直接对页面 div 调
-  // insertBefore 会抛 NotFoundError，而 loadSettings 的 try/catch 把它吞掉，
-  // 现场表现只是「开关点了一点反应都没有」。
-  const pageGateway = el('pageGateway');
-  const pageAccounts = el('pageAccounts');
-  const kids = node => Array.from(node.children);
-  const bodyOf = node => kids(node).find(n => n.classList && n.classList.contains('page-nav-body'));
+  REQUESTS = [];
+  api.refreshActivityBoardOnTasks();
+  await new Promise(r => setTimeout(r, 0));
+  check('停留在自动化页且未翻页时会自动刷新记录',
+    REQUESTS.some(u => u.indexOf('/activity/history') === 0), JSON.stringify(REQUESTS));
 
-  const accountsBody = document.createElement('div');
-  accountsBody.classList.add('page-nav-body');
-  pageAccounts.appendChild(accountsBody);
-  const accountsHeader = document.createElement('div');
-  accountsBody.appendChild(accountsHeader);
-  const home = el('accountsHomeAnchor');
-  accountsBody.appendChild(home);
-  const moved = [0, 1, 2].map(() => document.createElement('section'));
-  moved.forEach(s => accountsBody.appendChild(s));
+  REQUESTS = [];
+  await api.loadActivityBoard(false, true);
+  REQUESTS = [];
+  api.refreshActivityBoardOnTasks();
+  check('展开加载更多后不自动重置回第一页',
+    !REQUESTS.some(u => u.indexOf('/activity/history') === 0), JSON.stringify(REQUESTS));
 
-  const gatewayBody = document.createElement('div');
-  gatewayBody.classList.add('page-nav-body');
-  pageGateway.appendChild(gatewayBody);
-  const anchor = el('accountsSectionsAnchor');
-  gatewayBody.appendChild(anchor);
+  api.switchMainTab('gateway');
+  await api.loadActivityBoard();
+  REQUESTS = [];
+  api.refreshActivityBoardOnTasks();
+  check('不在自动化页时不触发活动记录刷新',
+    !REQUESTS.some(u => u.indexOf('/activity/history') === 0), JSON.stringify(REQUESTS));
 
-  const sectionsOfAccounts = () => {
-    const body = bodyOf(pageAccounts);
-    return body ? kids(body).filter(n => n.tagName === 'SECTION') : [];
-  };
-
-  check('场景就位：账号页（含包裹层）里有三个区块', sectionsOfAccounts().length === 3,
-    String(sectionsOfAccounts().length));
-  check('合并锚点不在页面 div 直下，而在 .page-nav-body 里',
-    kids(pageGateway).indexOf(anchor) === -1 && kids(gatewayBody).indexOf(anchor) >= 0);
-
-  api.applyAccountsTabLayout(false);
-  check('合并后账号页不再有区块', sectionsOfAccounts().length === 0,
-    String(sectionsOfAccounts().length));
-  check('合并后三个区块都挂在网关页的包裹层里',
-    moved.every(s => kids(gatewayBody).includes(s)));
-  check('合并后区块排在锚点之前',
-    moved.every(s => kids(gatewayBody).indexOf(s) < kids(gatewayBody).indexOf(anchor)));
-  check('合并后「账号」页签被藏起来', el('btnNavAccounts').style.display === 'none',
-    el('btnNavAccounts').style.display);
-  check('合并后网关页签改名「网关与账号」', el('navGatewayLabel').textContent === '网关与账号',
-    el('navGatewayLabel').textContent);
-  check('合并后开关读回来是关', api.accountsSeparateTab() === false);
-
-  // 再调一次必须还是同一个结果：每次进设置页 loadSettings 都会调
-  api.applyAccountsTabLayout(false);
-  check('重复应用合并是幂等的',
-    moved.every(s => kids(gatewayBody).includes(s)) && sectionsOfAccounts().length === 0);
-
-  api.applyAccountsTabLayout(true);
-  check('拆开后三个区块回到账号页', sectionsOfAccounts().length === 3,
-    String(sectionsOfAccounts().length));
-  check('拆开后顺序不变', sectionsOfAccounts().join('|') === moved.join('|'));
-  check('拆开后网关页签改回「网关」', el('navGatewayLabel').textContent === '网关',
-    el('navGatewayLabel').textContent);
-  check('拆开后开关读回来是开', api.accountsSeparateTab() === true);
-
-  document.documentElement.setAttribute('data-console-layout', 'on');
-  api.applyAccountsTabLayout(false);
-  check('控制台布局保持运行概览文案', el('navGatewayLabel').textContent === '运行概览');
-  check('控制台布局仍将账号区合并到网关页', moved.every(s => kids(gatewayBody).includes(s)));
-
+  // 2j. 账号是固定的一页：切过去就停在账号页。旧的合并模式会把 ?tab=accounts
+  //     改道去别的页，那套改道随开关一起删除了。
+  api.switchMainTab('accounts');
+  check('切到账号页签就停在账号页', api.currentTab() === 'accounts', api.currentTab());
+  check('账号页容器被点亮', el('pageAccounts').classList.contains('active'));
+  api.switchMainTab('gateway');
+  check('网关页与账号页是两个页面', api.currentTab() === 'gateway'
+    && el('pageGateway').classList.contains('active') && !el('pageAccounts').classList.contains('active'));
 
   // 2k. 一键切换所有出站身份：按钮显示当前身分，点一下切到下一个并提交全量
   window.ACCOUNTS = [{uid: 'u1', product: 'workbuddy'}, {uid: 'u2', product: 'workbuddy'}];

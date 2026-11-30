@@ -1,7 +1,7 @@
 /* The multiplier the panel shows must be the one the gateway fetched.
 
    renderAvailableModels() used to force "限时免费 0.00x" for three hardcoded ids
-   (hy3, hy4-preview-f, intl deepseek-v4.1-flash) no matter what /v1/models
+   (hy3, hy4-preview-f, intl deepseek-v4.1-flash) no matter what /panel/model-catalog
    reported for their credits, and to print a hardcoded 0.79x when a cn model
    carried none - so the panel could keep advertising a price the catalogue no
    longer had. The badge now follows the credits value alone: 0.00 is the free
@@ -40,7 +40,7 @@ const creditsCell = model => {
   global.MODELS_DATA = [model];
   window.MODELS_DATA = [model];
   api.renderAvailableModels();
-  const m = /data-label="消费倍率">([\s\S]*?)<\/td>/.exec(tbody.innerHTML);
+  const m = /data-label="计费 \/ 优惠">([\s\S]*?)<\/td>/.exec(tbody.innerHTML);
   return m ? m[1] : '';
 };
 
@@ -122,7 +122,7 @@ cell = creditsCell({id: 'gpt-6-astra', credits: 'x6.67',
                     entitlement: {source: 'catalog', required: 'standard', at: 1}});
 check('the catalogue tier label is rendered', cell.includes('Pro Only'), cell);
 check('the multiplier is still rendered', cell.includes('6.67x'), cell);
-check('the cell allows wrapping', /class="rate-cell"/.test(tbody.innerHTML),
+check('the cell allows wrapping', /rate-cell/.test(tbody.innerHTML),
       tbody.innerHTML);
 check('the catalogue tooltip names its source', cell.includes('上游目录声明'), cell);
 cell = creditsCell({id: 'gpt-6-astra', credits: 'x6.67',

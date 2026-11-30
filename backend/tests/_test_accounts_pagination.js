@@ -26,8 +26,8 @@ const script = dashboardScript();
 /* ---- 0. 结构 ------------------------------------------------------------ */
 
 assert.ok(/const ACCT_PAGE_SIZE = 50;/.test(script), '账号表每页 50 个');
-assert.ok(/setInterval\(\(\) => \{ if\(!document\.hidden && accountsTabActive\(\)\) loadAccounts\(true\); \}, 15000\)/.test(script),
-  '15 秒账号轮询要同时看 document.hidden 与 accountsTabActive，并以轮询身份调用');
+assert.ok(/setInterval\(\(\) => \{ if\(PANEL_READY && !document\.hidden && accountsTabActive\(\)\) loadAccounts\(true\); \}, 15000\)/.test(script),
+  '15 秒账号轮询只在已登录且可见的账号相关页运行');
 assert.ok(!/getJSON\('\/accounts\?realm=all', [^)]*POLL_READ/.test(script),
   '/accounts 不能走 POLL_READ：响应里有带凭据的代理地址，必须 no-store');
 assert.ok(!/postJSON\('\/accounts\/credits', \{\}\)/.test(script),
@@ -223,13 +223,9 @@ const tick = () => new Promise(r => setImmediate(r));
   assert.deepStrictEqual(reads, ['no-store', 'no-store'], '/accounts 一律 no-store: ' + reads);
 
   /* ---- 5. 页签门控 ---------------------------------------------------- */
-  for(const t of ['gateway', 'accounts', 'tasks']) assert.ok(api.accountsTabActive(t), t + ' 要轮询账号');
-  for(const t of ['analytics', 'logs', 'settings', 'agents']) assert.ok(!api.accountsTabActive(t), t + ' 不轮询账号');
-  window.__NEXT_UI__ = false;
-  assert.ok(!api.accountsTabActive('overview'), '旧布局没有总览页，不轮询');
-  window.__NEXT_UI__ = true;
-  assert.ok(api.accountsTabActive('overview'), '新导航总览页有账号健康卡，要轮询');
-  window.__NEXT_UI__ = false;
+  // 圣轮读取账号状态画节点，运行详情读取账号健康与出口余额，这两页也要轮询。
+  for(const t of ['gateway', 'accounts', 'tasks', 'overview', 'runtime']) assert.ok(api.accountsTabActive(t), t + ' 要轮询账号');
+  for(const t of ['analytics', 'logs', 'settings', 'agents', 'api', 'media']) assert.ok(!api.accountsTabActive(t), t + ' 不轮询账号');
 
   /* ---- 6. 改筛选回到第 1 页 ------------------------------------------- */
   window.ACCOUNTS = makeAccounts(120, true);

@@ -34,16 +34,30 @@ function section(id){
 
 const daily = section('sectionDailyTasks');
 const growth = section('sectionGrowthTasks');
+const tasksPageStart = html.indexOf('<div id="pageTasks"');
+const tasksPageEnd = html.indexOf('</div><!-- /pageTasks -->', tasksPageStart);
+assert.ok(tasksPageStart >= 0 && tasksPageEnd > tasksPageStart, '缺少 #pageTasks 容器');
+const tasksPage = html.slice(tasksPageStart, tasksPageEnd);
+const accountsPageStart = html.indexOf('<div id="pageAccounts"');
+const accountsPageEnd = html.indexOf('</div><!-- /pageAccounts -->', accountsPageStart);
+assert.ok(accountsPageStart >= 0 && accountsPageEnd > accountsPageStart, '缺少 #pageAccounts 容器');
+const accountsPage = html.slice(accountsPageStart, accountsPageEnd);
 
+// 2026-11 工作台重排：区块标题不再带内联样式，样式统一在 #workbenchStyles。
 check('每日任务区块标题是「每日任务」',
-  /<h2 style="margin:0">每日任务<\/h2>/.test(daily));
+  /<h2>每日任务<\/h2>/.test(daily));
 check('每日任务区块有总入口',
   /<button class="primary" id="btnRunAllDailyTasks" onclick="runAllDailyTasks\(this\)">一键执行每日任务<\/button>/.test(daily));
+// 2026-11：一个区块只留一个 .primary（总入口「一键执行每日任务」），单项动作是次级按钮。
 check('国际版签到仍在每日任务区块',
-  /<button class="primary" id="btnPageDailyChat" onclick="doDailyChat\(this\)">一键国际版签到<\/button>/.test(daily) &&
+  /<button class="sec" id="btnPageDailyChat" onclick="doDailyChat\(this\)">一键国际版签到<\/button>/.test(daily) &&
   /id="btnPageDailyChatPending"[^>]*onclick="doDailyChatPending\(this\)"/.test(daily));
+check('优先 Flash 开关位于国际版每日签到区块',
+  /id="taskDailyChatPreferFlash"[^>]*checked[^>]*onchange="saveDailyChatPreferFlash\(this\)"/.test(daily));
+check('设置页不再重复显示优先 Flash 开关',
+  !html.includes('id="setDailyChatPreferFlash"'));
 check('国内版签到仍在每日任务区块',
-  /<button class="primary" id="btnPageCheckin" onclick="triggerBuddyCheckin\(this\)">一键国内版签到<\/button>/.test(daily));
+  /<button class="sec" id="btnPageCheckin" onclick="triggerBuddyCheckin\(this\)">一键国内版签到<\/button>/.test(daily));
 check('猫猫旅行是每日任务单项入口',
   /<button id="btnCatTravel" onclick="triggerCatTravel\(this\)">猫猫旅行<\/button>/.test(daily));
 check('连登管家是每日任务单项入口',
@@ -55,9 +69,27 @@ check('每日任务区块保留国际版与国内版状态卡',
   daily.includes('id="cnTodayCheckinState"') &&
   daily.includes('id="stkDays"') &&
   daily.includes('id="catState"'));
+check('每日任务区块豁免 win-capped 限高并取消内部滚动与吸顶首行',
+  /body\.win-capped \.main-page :is\([^)]*#sectionDailyTasks[^)]*\)\{max-height:none;overflow:visible\}/.test(html) &&
+  /body\.win-capped \.main-page #sectionDailyTasks\{padding-top:18px\}/.test(html) &&
+  /body\.win-capped \.main-page #sectionDailyTasks>:first-child\{position:static;background:transparent;padding-top:0;padding-bottom:0;margin-bottom:14px!important\}/.test(html));
+check('每日任务区块拍平嵌套边框容器',
+  !daily.includes('border:1px solid var(--line);border-radius:12px') &&
+  !daily.includes('border:1px solid var(--line);border-radius:10px') &&
+  /class="task-realm-panel"/.test(daily) &&
+  /\.task-realm-panel\{border-top:1px solid var\(--line\);padding-top:16px\}/.test(html));
+check('国内版账号选择器收进「国内版每日福利」标题栏内',
+  daily.indexOf('国内版每日福利') > 0 &&
+  daily.indexOf('id="cnCheckinAcctPicker"') > daily.indexOf('国内版每日福利') &&
+  daily.indexOf('id="cnCheckinAcctPicker"') < daily.indexOf('id="btnPageCheckin"'));
+check('「签到与活跃记录」已移入自动化页底部',
+  tasksPage.includes('id="workbuddyActivitySection"') &&
+  tasksPage.indexOf('id="workbuddyActivitySection"') > tasksPage.indexOf('id="sectionGrowthTasks"') &&
+  !accountsPage.includes('id="workbuddyActivitySection"'));
 
+// 2026-11 工作台重排：区块标题不再带内联样式。
 check('一次性区块标题是「一次性 / 活动福利」',
-  /<h2 style="margin:0">一次性 \/ 活动福利<\/h2>/.test(growth));
+  /<h2>一次性 \/ 活动福利<\/h2>/.test(growth));
 check('一次性区块只有一个总入口',
   /<button class="primary" id="btnRunTasks" onclick="runGrowthTasks\(this\)">一键完成一次性任务<\/button>/.test(growth));
 check('一次性区块不包含每日单项按钮',
@@ -70,11 +102,40 @@ check('一次性区块保留任务表与日志',
 
 check('任务表过滤每日夜猫子',
   /filter\(t => String\(t\.task_code \|\| ''\) !== 'black_cat'\)/.test(script));
-check('两个国内账号下拉框双向同步',
-  /\["growthAcctSelect", "cnCheckinAcctSelect"\]\.forEach/.test(script) &&
-  /if\(el && el\.value !== uid\) el\.value = uid;/.test(script));
+check('两个国内账号选择器共用同一份选中状态',
+  /const GROWTH_PICKERS = \[/.test(script) &&
+  /key: 'growth'/.test(script) && /key: 'daily'/.test(script) &&
+  /function renderGrowthTriggerLabels\(\)/.test(script));
 check('调度器保留独立的立即巡检按钮',
   /id="btnTriggerSched" onclick="triggerSchedulerNow\(this\)"/.test(html));
+
+/* ---- 任务页开关：立即保存，失败时回滚界面 ------------------------------- */
+const flashStart = script.indexOf('function applyDailyChatPreferFlash');
+const flashEnd = script.indexOf('\nasync function loadGrowthTasks', flashStart);
+assert.ok(flashStart >= 0 && flashEnd > flashStart,
+  '找不到优先 Flash 开关逻辑，测试需要更新');
+
+const flashElements = {
+  taskDailyChatPreferFlash: {checked: true, disabled: false},
+  taskDailyChatPreferFlashState: {textContent: '', style: {}},
+};
+const flashDocument = {getElementById: id => flashElements[id] || null};
+const flashWindow = {CURRENT_SETTINGS: {daily_chat_prefer_flash: true}};
+let flashPosts = [];
+let flashToasts = [];
+let flashFail = false;
+const flashPostJSON = async (url, body) => {
+  flashPosts.push({url: url, body: body});
+  if(flashFail) throw new Error('network down');
+  return {ok: true};
+};
+const flashToast = (msg, kind) => { flashToasts.push({msg: msg, kind: kind}); };
+const flashFactory = new Function(
+  'document', 'window', 'postJSON', 'toast',
+  script.slice(flashStart, flashEnd) +
+  '\nreturn {applyDailyChatPreferFlash, saveDailyChatPreferFlash};'
+);
+const flashApi = flashFactory(flashDocument, flashWindow, flashPostJSON, flashToast);
 
 /* ---- 每日总执行：某一步返回 false 时仍继续，并正确汇总 ------------------ */
 const start = script.indexOf('async function runAllDailyTasks');
@@ -107,6 +168,30 @@ const runAll = factory(document, toast, doDailyChatPending,
   triggerBuddyCheckin, triggerCatTravel, triggerStreakBonus, triggerNightTask);
 
 (async () => {
+  flashApi.applyDailyChatPreferFlash(false);
+  check('任务页开关按后端值回填',
+    flashElements.taskDailyChatPreferFlash.checked === false &&
+    /关闭/.test(flashElements.taskDailyChatPreferFlashState.textContent));
+  flashElements.taskDailyChatPreferFlash.checked = false;
+  await flashApi.saveDailyChatPreferFlash(flashElements.taskDailyChatPreferFlash);
+  check('任务页开关立即保存到 /settings/save',
+    flashPosts.length === 1 &&
+    flashPosts[0].url === '/settings/save' &&
+    flashPosts[0].body.daily_chat_prefer_flash === false,
+    JSON.stringify(flashPosts));
+  check('保存成功后同步本地设置状态',
+    flashWindow.CURRENT_SETTINGS.daily_chat_prefer_flash === false &&
+    flashToasts.length === 1 && flashToasts[0].kind === 'ok');
+
+  flashPosts = [];
+  flashToasts = [];
+  flashFail = true;
+  flashElements.taskDailyChatPreferFlash.checked = true;
+  await flashApi.saveDailyChatPreferFlash(flashElements.taskDailyChatPreferFlash);
+  check('保存失败时开关回滚并提示失败',
+    flashElements.taskDailyChatPreferFlash.checked === false &&
+    flashToasts.length === 1 && flashToasts[0].kind === 'bad');
+
   await runAll({disabled: false, textContent: '一键执行每日任务'}, ['uid-a']);
   check('失败步骤不会中断后续步骤',
     JSON.stringify(calls) === JSON.stringify([

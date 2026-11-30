@@ -166,8 +166,6 @@ def _requested_effort(payload):
         return "high" if payload.get("enable_thinking") else "none"
     return ""
 
-_LOCK = threading.RLock()
-
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -262,20 +260,12 @@ def load_config(accounts_dir):
 def save_config(accounts_dir, patch):
     """保存配置；返回完整配置。非法值抛 ValueError。
 
-    整段读-改-写必须在 `_LOCK` 内完成。只靠 `wb_settings.save()` 内部那把锁
-    是不够的——它只保护「写」这一步，`load_config()` 读到的旧值到
-    `wb_settings.save()` 落盘之间有一个窗口。面板连续点两次保存、或者两个
-    浏览器同时保存时，后一次会用「读到旧值 + 自己那一项」覆盖掉前一次刚写
-    进去的另一项，且双方都拿到 200，没有任何报错。
-
-    锁序：这里持有 `_LOCK` 时会调用 `wb_settings.load/save`，它们各自持
-    `wb_settings._lock`。反向（`wb_settings` 持锁时调 `wb_codearts`）不存在，
-    见 `wb_settings.set_codearts_config()` —— 它只做转发，不持锁。所以
-    `_LOCK -> wb_settings._lock` 是唯一的获取顺序，不会死锁。
+    The settings lock covers the entire read-modify-write, including calls
+    made as part of a panel settings transaction.
     """
     if not isinstance(patch, dict):
         raise ValueError("codearts settings must be an object")
-    with _LOCK:
+    with wb_settings._lock:
         current = load_config(accounts_dir)
         merged = dict(current)
         for key in DEFAULTS:
@@ -946,7 +936,7 @@ def pool_for(accounts_dir, trigger_auto=True):
             for acct in pool.accounts:
                 acct.max_concurrent = cfg.get("max_concurrent", 1)
     # 锁外触发：自动签到只做判断/记账，真正的领积分在后台线程里跑。
-    if trigger_auto:
+    if trigger_auto and cfg["enabled"]:
         _maybe_auto_checkin(pool)
     return pool
 
@@ -1691,7 +1681,7 @@ def build_chat_body(payload, session_key=None):
         raise CodeArtsBadRequest("request body must be a JSON object")
     from wb_proxy import (cleanup_orphan_tool_calls, merge_adjacent_tool_calls,
                           normalize_roles, normalize_tools,
-                          repack_tool_result_blocks)
+                          repack_tool_result_blocks, strip_replay_boundaries)
     # 只发 Go 版 chatBodyV2 会发的字段；客户端多出来的采样/格式字段一律丢掉，
     # 避免华为网关对未知字段返回 400。
     allowed = {
@@ -1733,7 +1723,7 @@ def build_chat_body(payload, session_key=None):
     messages, _ = cleanup_orphan_tool_calls(messages)
     if not messages:
         raise CodeArtsBadRequest("messages is empty")
-    body["messages"] = messages
+    body["messages"] = strip_replay_boundaries(messages)
     # CodeArts builds its own chat body and therefore bypasses the generic
     # normalize_tools() pass. A client tool entry without a usable
     # ``function`` object (``{"type": "function"}``, a bare server tool such

@@ -136,11 +136,15 @@ const api = new Function(script + `
   return { applyAgent, restoreAgent, loadAgents,
            setAgents: window.__setAgents, setSelection: window.__setSelection,
            setModelsData: window.__setModelsData,
+           setViewRealm: function(r){ window.VIEW_REALM = r; },
+           setAccounts: function(list){ window.ACCOUNTS = list || []; },
            loadAgentsAvailability, switchMainTab,
            loadAgentModelSelection, applyModelPickAction, isModelPicked,
-           syncModelPickBoxes, saveModelSelection,
+           isSavedModelPicked, defaultModelPicked,
+           syncModelPickBoxes, saveModelSelection, loadModels,
            selection: function(){ return Array.from(AGENT_MODEL_SELECTION); },
            isConfigured: function(){ return MODEL_SELECTION_CONFIGURED; },
+           isDirty: function(){ return MODEL_SELECTION_DIRTY; },
            agentsAvailable: function(){ return AGENTS_AVAILABLE; },
            currentTab: function(){ return currentMainTab; } };`)();
 
@@ -306,6 +310,112 @@ const check = (label, cond, extra) => {
         /已选 0/.test(element('availModelCount').textContent || ''),
         element('availModelCount').textContent);
 
+  // ---- 手动保存与默认 Pro Only 规则 -----------------------------------------
+  const INTL_MODELS = [
+    {id: 'intl-free', context_window: 128000},
+    {id: 'intl-pro', context_window: 200000, entitlement: {source: 'catalog', required: 'standard'}},
+  ];
+  const CN_MODELS = [
+    {id: 'cn-base', context_window: 128000},
+    {id: 'cn-pro-tag', context_window: 128000, entitlement: {source: 'catalog', required: 'standard'}},
+  ];
+  api.setViewRealm('intl');
+  api.setAccounts([{uid: 'u-free', realm: 'intl', enabled: true, tier: {paid: false}}]);
+  api.setModelsData(INTL_MODELS.slice());
+  SELECTED.configured = false;
+  SELECTED.models = [];
+  await api.loadAgentModelSelection();
+  check('未保存且无国际版 Pro 账号 ⇒ Pro Only 模型默认不勾选',
+        api.isModelPicked('intl-free') === true && api.isModelPicked('intl-pro') === false);
+  // 只有停用的国际版 Pro 或国内版 Pro 账号，仍不自动勾选国际版 Pro Only
+  api.setAccounts([
+    {uid: 'u-intl-disabled', realm: 'intl', enabled: false, tier: {paid: true}},
+    {uid: 'u-cn-paid', realm: 'cn', enabled: true, tier: {paid: true}},
+  ]);
+  check('停用国际版 Pro 或国内版 Pro 账号 ⇒ 不触发国际版 Pro Only 默认勾选',
+        api.isModelPicked('intl-pro') === false);
+  // 存在已启用的国际版 Pro 账号（tier.paid 或旧 credits.is_paid_user）时自动勾选
+  api.setAccounts([{uid: 'u-intl-paid', realm: 'intl', enabled: true, tier: {paid: true}}]);
+  check('存在已启用的国际版 Pro 账号 (tier.paid) ⇒ Pro Only 自动勾选',
+        api.isModelPicked('intl-pro') === true);
+  api.setAccounts([{uid: 'u-intl-legacy-paid', realm: 'intl', enabled: true, credits: {is_paid_user: true}}]);
+  check('存在已启用的国际版 Pro 账号 (credits.is_paid_user) ⇒ Pro Only 自动勾选',
+        api.isModelPicked('intl-pro') === true);
+  // 国内版默认全部勾选（即便带有 entitlement 标记、无付费账号）
+  api.setViewRealm('cn');
+  api.setAccounts([]);
+  api.setModelsData(CN_MODELS.slice());
+  check('国内版未保存时默认全部勾选',
+        api.isModelPicked('cn-base') === true && api.isModelPicked('cn-pro-tag') === true);
+
+  // 未点击「保存勾选」前，改动仅停留在本地草稿并显示「未保存」，不发请求也不改变一键配置清单
+  api.setViewRealm('intl');
+  api.setAccounts([{uid: 'u-free', realm: 'intl', enabled: true, tier: {paid: false}}]);
+  api.setModelsData(INTL_MODELS.slice());
+  api.setAgents({
+    clients: CLIENTS, keys: [], models: INTL_MODELS,
+    gateway: {base_url: 'http://127.0.0.1:8788/v1'},
+    model_embedding_clients: ['dsh'],
+  }, INTL_MODELS);
+  requests.length = 0;
+  fireDocument('change', {target: {
+    dataset: {modelId: 'intl-free'}, checked: false,
+    classList: {contains: name => name === 'model-pick'},
+  }});
+  check('勾选改动后标记为未保存，且不会立即触发 /agents/model-selection 请求',
+        api.isDirty() === true
+          && element('modelSelectionStatus').textContent === '未保存'
+          && !requests.some(r => r.url.indexOf('/agents/model-selection') !== -1));
+  check('未保存前一键配置仍读取已保存/默认清单而非草稿',
+        api.isSavedModelPicked('intl-free') === true && api.isSavedModelPicked('intl-pro') === false);
+  await api.applyAgent('claude-code', null);
+  const unsavedApplyReq = requests.find(r => r.url.indexOf('/agents/apply') !== -1);
+  const unsavedApplyBody = JSON.parse((unsavedApplyReq && unsavedApplyReq.opts.body) || '{}');
+  check('未保存前 applyAgent 仍使用未修改的默认清单（仅 intl-free）',
+        Array.isArray(unsavedApplyBody.models) && unsavedApplyBody.models.length === 1
+          && unsavedApplyBody.models[0] === 'intl-free',
+        JSON.stringify(unsavedApplyBody.models));
+
+  // 首次保存前若跨版本切换再保存，应保留已改版本选择并补全另一出口默认清单
+  global.fetch = (url, opts) => {
+    const u = String(url);
+    requests.push({url: u, opts: opts || {}});
+    if (u.indexOf('/panel/model-catalog?realm=cn') !== -1) {
+      const payload = {data: CN_MODELS.slice()};
+      return Promise.resolve({status: 200, ok: true,
+        json: () => Promise.resolve(payload), text: () => Promise.resolve(JSON.stringify(payload))});
+    }
+    if (u.indexOf('/panel/model-catalog?realm=intl') !== -1) {
+      const payload = {data: INTL_MODELS.slice()};
+      return Promise.resolve({status: 200, ok: true,
+        json: () => Promise.resolve(payload), text: () => Promise.resolve(JSON.stringify(payload))});
+    }
+    return realFetch(url, opts);
+  };
+  api.setViewRealm('cn');
+  await api.loadModels();
+  check('首次保存前切换到国内版，国内版未编辑模型仍保持默认勾选',
+        api.isModelPicked('cn-base') === true && api.isModelPicked('intl-free') === false);
+  requests.length = 0;
+  await Promise.all([api.saveModelSelection(), api.saveModelSelection()]);
+  const savePosts = requests.filter(r => r.url.indexOf('/agents/model-selection') !== -1);
+  const savedBody = JSON.parse((savePosts[0] && savePosts[0].opts.body) || '{}');
+  check('并发点击保存勾选只发一次请求，并清除未保存状态',
+        savePosts.length === 1 && api.isDirty() === false && element('modelSelectionStatus').textContent === '');
+  check('保存结果保留国际版取消的勾选并包含国内版默认模型',
+        Array.isArray(savedBody.models)
+          && savedBody.models.indexOf('intl-free') === -1
+          && savedBody.models.indexOf('intl-pro') === -1
+          && savedBody.models.indexOf('cn-base') !== -1,
+        JSON.stringify(savedBody.models));
+
+  api.setViewRealm('intl');
+  api.setModelsData(MODELS.slice());
+  global.fetch = (url, opts) => {
+    requests.push({url: String(url), opts: opts || {}});
+    return respond(url, opts);
+  };
+
   SELECTED.configured = true;
   select(['model-a', 'model-b']);
 
@@ -372,8 +482,10 @@ const check = (label, cond, extra) => {
   check('an unknown client is a no-op, not a crash',
         requests.filter(r => r.url.indexOf('/agents/apply') !== -1).length === 0);
 
-  // 服务端形态（看板不在网关本机）时入口整个撤掉（issue #246）：
-  // /agents/available 回 enabled:false → Tab 隐藏，?tab=agents 的书签退回网关页。
+  // 服务端形态（看板不在网关本机）时入口不可用（issue #246）：/agents/available 回
+  // enabled:false → 侧栏的「智能体」入口标成不可用并说明原因，?tab=agents 的书签
+  // 退回网关页。旧顶栏的做法是藏起页签按钮（#btnNavAgents）；那套顶栏已删除，
+  // 壳的入口一直是「标灰 + 说明」而不是藏，这里按壳的真实行为断言。
   global.fetch = (url, opts) => {
     if (String(url).indexOf('/agents/available') !== -1) {
       const payload = {enabled: false};
@@ -385,13 +497,36 @@ const check = (label, cond, extra) => {
     }
     return realFetch(url, opts);
   };
-  const navAgents = element('btnNavAgents');
   await api.loadAgentsAvailability();
-  check('a server-form panel hides the agents tab',
-        navAgents.style.display === 'none', JSON.stringify(navAgents.style));
   check('the availability flag flips to false', api.agentsAvailable() === false);
+
+  // 入口的高亮与标记由壳的 nextSyncChrome() 写：把侧栏的「智能体」入口喂给它。
+  const agentsEntry = {
+    attrs: {}, toggles: [],
+    classList: {add(){}, remove(){}, contains(){ return false; },
+                toggle(name, on){ agentsEntry.toggles.push([name, !!on]); }},
+    setAttribute(name, value){ agentsEntry.attrs[name] = String(value); },
+    getAttribute(name){ return agentsEntry.attrs[name] || ''; },
+    removeAttribute(name){ delete agentsEntry.attrs[name]; },
+  };
+  const queryAll = document.querySelectorAll;
+  document.querySelectorAll = sel => sel === '[data-next-tab="agents"]' ? [agentsEntry] : queryAll(sel);
+  window.nextSyncChrome('gateway');
+  document.querySelectorAll = queryAll;
+  check('a server-form panel marks the agents entry as unavailable',
+        agentsEntry.toggles.some(([name, on]) => name === 'next-disabled' && on)
+          && agentsEntry.attrs['data-disabled'] === '1',
+        JSON.stringify([agentsEntry.toggles, agentsEntry.attrs]));
+  check('the entry says why it is unavailable',
+        /127\.0\.0\.1/.test(agentsEntry.attrs.title || ''), agentsEntry.attrs.title);
+
   api.switchMainTab('agents');
   check('a stale agents tab falls back to the gateway page',
+        api.currentTab() === 'gateway', api.currentTab());
+
+  // 点侧栏入口同样进不去：nextGo() 拒绝切页并提示，当前页不变。
+  window.nextGo('agents');
+  check('the sidebar entry refuses to open the page',
         api.currentTab() === 'gateway', api.currentTab());
 
   process.stdout.write('agent config UI assertions passed (' + checks + ' checks)\n');

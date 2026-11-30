@@ -1,7 +1,6 @@
 {
-  "version": "v2.1.3",
-  "releaseTag": "v2.1.3",
-  "installedAt": "2026-11-13T08:16:16.707Z",
-  "source": "official-github-release",
-  "repo": "ardeyouxipianyi/workbuddy2api-hub"
+  "version": "v2.4.5",
+  "synced_at": "2026-11-30T02:46:06.749Z",
+  "upstream": "https://github.com/mkktop/workbuddy2api-hub.git",
+  "tag": "v2.4.5"
 }

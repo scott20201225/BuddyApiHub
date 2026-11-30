@@ -35,10 +35,12 @@ def make_account(uid, realm="cn", credits=None, **extra):
     return wb_accounts.Account(data)
 
 
-def credits(*days, package_code="package", remain=100, no_expiry=False):
+def credits(*days, package_code="package", remain=100, no_expiry=False,
+            cycle_reset=False, cycle_reset_days_left=None):
     """A credits blob whose packages expire in the given days.
 
     A None day stands for a package the upstream gave no end date for.
+    ``cycle_reset`` marks the monthly-reset opt-in fixtures.
     """
     packages = []
     for index, day in enumerate(days):
@@ -50,6 +52,8 @@ def credits(*days, package_code="package", remain=100, no_expiry=False):
             "size": remain,
             "days_left": day,
             "no_expiry": no_expiry,
+            "cycle_reset": bool(cycle_reset),
+            "cycle_reset_days_left": cycle_reset_days_left,
             "is_expired": day is not None and day < 0,
         })
     total = remain * len(packages)
@@ -66,22 +70,26 @@ def _epoch_ms(offset_days, base=None):
     return int(stamp.timestamp() * 1000)
 
 
-def raw_package(cycle_end, deduction_end=None, size=100, remain=100, code="pkg"):
+def raw_package(cycle_end, deduction_end=None, size=100, remain=100, code="pkg",
+                cycle_start=None):
     acc = {
         "PackageName": "P", "PackageCode": code,
         "CycleCapacitySize": size, "CycleCapacityRemain": remain,
         "CycleCapacityUsed": size - remain,
         "CycleEndTime": cycle_end,
     }
+    if cycle_start is not None:
+        acc["CycleStartTime"] = cycle_start
     if deduction_end is not None:
         acc["DeductionEndTime"] = deduction_end
     return acc
 
 
-def built_package(cycle_end, deduction_end):
+def built_package(cycle_end, deduction_end, cycle_start=None):
     """A package the way _parse_package_account would have built it."""
     return make_account("helper")._parse_package_account(
-        raw_package(cycle_end=cycle_end, deduction_end=deduction_end))
+        raw_package(cycle_end=cycle_end, deduction_end=deduction_end,
+                    cycle_start=cycle_start))
 
 
 class ExpiringWindowSettingTests(unittest.TestCase):
@@ -104,6 +112,17 @@ class ExpiringWindowSettingTests(unittest.TestCase):
             self.assertEqual(wb_settings.reserve_credits(directory), 0)
             self.assertEqual(wb_settings.daily_credit_limit(directory), 0)
             self.assertEqual(wb_settings.model_daily_token_limit(directory), 0)
+
+    def test_monthly_reset_switch_is_off_by_default_and_round_trips(self):
+        with tempfile.TemporaryDirectory(prefix="expiry-setting-") as directory:
+            self.assertEqual(
+                wb_settings.expiring_include_cycle_reset(directory), 0)
+            self.assertEqual(
+                wb_settings.set_expiring_include_cycle_reset(directory, 1), 1)
+            self.assertEqual(
+                wb_settings.expiring_include_cycle_reset(directory), 1)
+            self.assertEqual(
+                wb_settings.set_expiring_include_cycle_reset(directory, 0), 0)
 
 
 class CreditsRefreshSettingTests(unittest.TestCase):
@@ -175,6 +194,40 @@ class ExpirySemanticsTests(unittest.TestCase):
             ],
         })
         self.assertAlmostEqual(account.soonest_expiring_days(), 5.0, delta=0.2)
+
+    def test_monthly_cycle_is_detected_for_no_expiry_packages(self):
+        account = make_account("s6")
+        package = account._parse_package_account(raw_package(
+            cycle_start=_local_text(-6), cycle_end=_local_text(23),
+            deduction_end=_epoch_ms(365 * 8)))
+        self.assertTrue(package["no_expiry"])
+        self.assertTrue(package["cycle_reset"])
+        self.assertIsNone(package["days_left"])
+        self.assertAlmostEqual(package["cycle_reset_days_left"], 23.0, delta=0.2)
+
+    def test_a_long_span_is_not_a_monthly_cycle(self):
+        account = make_account("s7")
+        package = account._parse_package_account(raw_package(
+            cycle_start=_local_text(-365), cycle_end=_local_text(23),
+            deduction_end=_epoch_ms(365 * 8)))
+        self.assertTrue(package["no_expiry"])
+        self.assertFalse(package["cycle_reset"])
+        self.assertIsNone(package["cycle_reset_days_left"])
+
+    def test_cycle_reset_packages_are_skipped_by_default(self):
+        account = make_account("s8", credits=credits(
+            1, no_expiry=True, cycle_reset=True, cycle_reset_days_left=2.0))
+        # Fixture day=1 is ignored because no_expiry forces the cycle deadline.
+        self.assertFalse(account.expiring_include_cycle_reset)
+        self.assertIsNone(account.soonest_expiring_days())
+
+    def test_cycle_reset_packages_join_when_enabled(self):
+        account = make_account("s9", credits=credits(
+            None, remain=500, no_expiry=True, cycle_reset=True,
+            cycle_reset_days_left=2.5))
+        account.expiring_include_cycle_reset = True
+        self.assertEqual(account.soonest_expiring_days(), 2.5)
+        self.assertEqual(account.soonest_expiring_remain(), 500.0)
 
 
 class SoonestExpiringTests(unittest.TestCase):
@@ -357,6 +410,16 @@ class ApplyWindowTests(unittest.TestCase):
             self.assertEqual(pool.accounts[0].expiring_window_days, 5)
             self.assertTrue(pool.accounts[0].in_expiring_window())
 
+    def test_pool_copies_the_monthly_reset_opt_in(self):
+        with tempfile.TemporaryDirectory(prefix="expiry-apply-") as directory:
+            wb_settings.set_expiring_include_cycle_reset(directory, 1)
+            pool = wb_accounts.AccountPool(directory, log=lambda _m: None)
+            pool.accounts = [make_account("a1"), make_account("a2", realm="intl")]
+            pool.apply_expiring_window()
+            self.assertEqual(
+                [a.expiring_include_cycle_reset for a in pool.accounts],
+                [True, True])
+
 
 class CreditsRefresherTests(unittest.TestCase):
     def _pool_with(self, accounts, hours=6):
@@ -424,12 +487,267 @@ class CreditsRefresherTests(unittest.TestCase):
         # 失败后一小时内不再重试同一个账号，免得每个 tick 都打上游。
         self.assertIsNone(refresher.stalest_account(refresher.ttl_seconds()))
 
+    def test_first_tick_does_not_wait_a_full_interval(self):
+        """重启后第一轮必须尽快跑，不能先干等一个 interval。
+
+        进程重启时内存里没有任何余额，全靠磁盘上那份可能是几小时（甚至几天）
+        前的快照。旧实现的第一句就是 `_wake.wait(timeout=self.interval_seconds)`，
+        于是默认配置下用户要盯着昨天的数字整整半小时才等到第一次刷新。
+
+        这里用一个记录 timeout 的假 `_wake` 精确断言「第 N 轮等了多久」，
+        而不是靠 sleep 去猜。真正 sleep 的写法只能证明「1 秒内发生过一次」，
+        既抓不到「之后每轮没有回到 interval」，也钉不住生产值。
+        """
+        waits = []
+        refresher = self._driven_refresher(waits, tick_count=2)
+        refresher.start()
+        try:
+            self._wait_until(lambda: len(waits) >= 2, timeout=3.0)
+        finally:
+            refresher.stop()
+            refresher.join(timeout=3)
+
+        self.assertGreaterEqual(len(waits), 2, "至少应观察到两轮等待")
+        self.assertEqual(waits[0], wb_accounts.CreditsRefresher.FIRST_TICK_DELAY,
+                         "第一轮必须用 FIRST_TICK_DELAY")
+        self.assertLess(waits[0], refresher.interval_seconds,
+                        "首轮必须比常规间隔短")
+
+    def test_the_production_first_tick_delay_is_a_short_one(self):
+        """钉住生产值本身。
+
+        上一条测的是「循环第一轮用了 FIRST_TICK_DELAY」，取的是类常量；
+        它测不出这个常量被改成 0 或者删掉——而那正是本次要修的行为。
+        20 秒是给启动阶段一次性工作留的窗口，绝不是半小时级。
+        """
+        delay = wb_accounts.CreditsRefresher.FIRST_TICK_DELAY
+        self.assertIsInstance(delay, (int, float))
+        self.assertGreater(delay, 0, "首轮延迟必须为正数（0 等于立刻刷）")
+        self.assertLessEqual(delay, 120.0, "首轮延迟必须是短等待，不是十分钟级")
+        default_interval = wb_accounts.CreditsRefresher(
+            wb_accounts.AccountPool(tempfile.mkdtemp(prefix="dflt-"),
+                                    log=lambda _m: None)).interval_seconds
+        self.assertLess(delay * 10, default_interval,
+                        "首轮延迟应比默认 tick 小一个数量级以上")
+
+    def test_later_ticks_fall_back_to_the_configured_interval(self):
+        """首轮之后必须回到 interval，不能一直用首轮延迟狂刷上游。
+
+        FIRST_TICK_DELAY 是一次的特例，不是新的常规节奏。少了 run() 里的
+        `delay = self.interval_seconds` 这一行，整个循环都会按首轮延迟跑，
+        上游计费调用会被打爆——而 RefreshCadenceTests 全部直接驱动
+        `refresh_once()`，绕过了循环，抓不到这个问题。
+
+        同样用假 `_wake` 断言「第二轮及之后等的正好是 interval」，而不是
+        「等了 1.5 秒还没刷」——后者对任何 ≥1.6 秒的延迟都放行。
+        """
+        waits = []
+        refresher = self._driven_refresher(waits, tick_count=3)
+        refresher.start()
+        try:
+            self._wait_until(lambda: len(waits) >= 3, timeout=3.0)
+        finally:
+            refresher.stop()
+            refresher.join(timeout=3)
+
+        self.assertGreaterEqual(len(waits), 3, "至少应观察到三轮等待")
+        for index, waited in enumerate(waits[1:], start=2):
+            self.assertEqual(waited, refresher.interval_seconds,
+                             "第 %d 轮必须回到 interval，不能用首轮延迟" % index)
+
+    # -- 上面几条共用的桩 ---------------------------------------------------
+
+    def _driven_refresher(self, waits, tick_count=3):
+        """一个不会真的 sleep 的 CreditsRefresher。
+
+        `_wake.wait()` 换成记录 timeout 后立刻返回的假实现，`refresh_once()`
+        换成计数器；喂够 tick_count 轮之后让循环自行停下。
+        """
+        account = self._account("driven", None, fetch=lambda: {"ok": True})
+        _, pool = self._pool_with([account], hours=1)
+        refresher = wb_accounts.CreditsRefresher(pool, interval_seconds=60.0)
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) > tick_count:
+                refresher._stop_event.set()
+            return True
+
+        refresher._wake = type("FakeWake", (), {
+            "wait": staticmethod(fake_wait),
+            "set": lambda _self: None,
+            "clear": lambda _self: None,
+        })()
+        refresher.refresh_once = lambda now=None: None
+        return refresher
+
+    def _wait_until(self, predicate, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and not predicate():
+            time.sleep(0.02)
+        return predicate()
+
+    def test_local_estimate_does_not_fake_a_fresh_snapshot(self):
+        """本地扣减不能改写 updated_at。
+
+        consume_credit() 按上游回报的 credit 逐请求扣减余额，扣的是估算值。
+        如果把 updated_at 一并推进，stalest_account() 就会认为这个账号刚同步
+        过，于是繁忙账号永远轮不到真正的上游刷新——面板上的数字会越走越偏。
+        这条钉住「扣减 ≠ 刷新」这个边界，防止以后有人为了让数字看起来新一点
+        而顺手改 updated_at。
+        """
+        blob = {"remain": 100.0, "used": 0.0, "size": 100.0, "packages": [],
+                "updated_at": time.time() - 7 * 3600}
+        account = make_account("spendy", credits=blob)
+        before = blob["updated_at"]
+        account.consume_credit(2.5)
+        self.assertEqual(account.credits["remain"], 97.5)
+        self.assertEqual(account.credits["used"], 2.5)
+        self.assertEqual(account.credits["updated_at"], before,
+                         "updated_at 仍然只表示上游快照时刻")
+        # 扣减之后仍然算「过期」，下个 tick 依旧会被挑去真刷。
+        _, pool = self._pool_with([account])
+        refresher = wb_accounts.CreditsRefresher(pool)
+        self.assertEqual(refresher.stalest_account(refresher.ttl_seconds()).uid,
+                         "spendy")
+
     def test_disabled_accounts_are_skipped(self):
         account = self._account("off-account", None)
         account.enabled = False
         _, pool = self._pool_with([account])
         refresher = wb_accounts.CreditsRefresher(pool)
         self.assertIsNone(refresher.stalest_account(refresher.ttl_seconds()))
+
+    # -- 启动预热：重启后第一轮刷全部账号 -------------------------------
+
+    def test_warm_sweep_refreshes_every_account(self):
+        """重启后不能只刷一个账号。
+
+        余额是调度与低余额保留线的输入。磁盘快照可能已是几小时前的数字，
+        旧节奏每 tick 只修一个账号，其余账号继续被放行；7 个账号一轮要
+        3.5 小时，足够把余额打穿。
+        """
+        seen = []
+        accounts = [self._account(uid, None,
+                                  fetch=lambda uid=uid: seen.append(uid) or {"ok": True})
+                    for uid in ("warm-a", "warm-b", "warm-c")]
+        _, pool = self._pool_with(accounts)
+        refresher = wb_accounts.CreditsRefresher(pool, warm_gap=0)
+        self.assertEqual(refresher.warm_sweep(), 3)
+        self.assertEqual(sorted(seen), ["warm-a", "warm-b", "warm-c"])
+
+    def test_warm_sweep_skips_disabled_and_parked_accounts(self):
+        seen = []
+        good = self._account("good", None, fetch=lambda: seen.append("good") or {"ok": True})
+        off = self._account("off", None, fetch=lambda: seen.append("off") or {"ok": True})
+        off.enabled = False
+        parked = self._account("parked", None,
+                               fetch=lambda: seen.append("parked") or {"ok": True})
+        _, pool = self._pool_with([good, off, parked])
+        refresher = wb_accounts.CreditsRefresher(pool, warm_gap=0)
+        refresher._parked["parked"] = time.time() + 3600
+        self.assertEqual(refresher.warm_sweep(), 1)
+        self.assertEqual(seen, ["good"])
+
+    def test_warm_start_can_be_switched_off(self):
+        seen = []
+        account = self._account("x", None, fetch=lambda: seen.append("x") or {"ok": True})
+        _, pool = self._pool_with([account])
+        refresher = wb_accounts.CreditsRefresher(pool, warm_start=False, warm_gap=0)
+        self.assertEqual(refresher.warm_sweep(), 0)
+        self.assertEqual(seen, [])
+
+    def test_run_first_tick_uses_warm_sweep_when_enabled(self):
+        """run 层：预热开启时首轮走 warm_sweep，后续回到 refresh_once。"""
+        calls = []
+        account = self._account("a", None, fetch=lambda: {"ok": True})
+        _, pool = self._pool_with([account])
+        refresher = wb_accounts.CreditsRefresher(pool, interval_seconds=60.0)
+        refresher._wake = type("FakeWake", (), {
+            "wait": lambda _self, timeout=None: None,
+            "set": lambda _self: None,
+            "clear": lambda _self: None,
+        })()
+        ticks = []
+
+        def fake_refresh(now=None):
+            ticks.append("once")
+            if len(ticks) >= 2:
+                refresher._stop_event.set()
+            return None
+
+        def fake_warm(now=None):
+            ticks.append("sweep")
+            return 1
+
+        refresher.refresh_once = fake_refresh
+        refresher.warm_sweep = fake_warm
+        refresher.start()
+        refresher.join(timeout=3)
+        self.assertEqual(ticks[:2], ["sweep", "once"])
+
+    def test_run_first_tick_keeps_legacy_refresh_when_warm_disabled(self):
+        """run 层：关闭预热时首轮必须仍执行原来的单账号刷新。"""
+        ticks = []
+        account = self._account("a", None, fetch=lambda: {"ok": True})
+        _, pool = self._pool_with([account])
+        refresher = wb_accounts.CreditsRefresher(
+            pool, interval_seconds=60.0, warm_start=False)
+        refresher._wake = type("FakeWake", (), {
+            "wait": lambda _self, timeout=None: None,
+            "set": lambda _self: None,
+            "clear": lambda _self: None,
+        })()
+
+        def fake_refresh(now=None):
+            ticks.append("once")
+            refresher._stop_event.set()
+            return None
+
+        refresher.refresh_once = fake_refresh
+        refresher.warm_sweep = lambda now=None: ticks.append("sweep")
+        refresher.start()
+        refresher.join(timeout=3)
+        self.assertEqual(ticks, ["once"])
+
+    def test_warm_sweep_wake_breaks_before_the_next_account(self):
+        """停止信号到达后不能再看下一个账号。"""
+        seen = []
+        accounts = [
+            self._account(uid, None, fetch=lambda uid=uid: seen.append(uid) or {"ok": True})
+            for uid in ("first", "second", "third")
+        ]
+        _, pool = self._pool_with(accounts)
+        refresher = wb_accounts.CreditsRefresher(pool, warm_gap=0.1)
+        original_refresh = refresher._refresh_account
+
+        def stop_after_first(account, now=None):
+            uid = original_refresh(account, now=now)
+            refresher._stop_event.set()
+            return uid
+
+        refresher._refresh_account = stop_after_first
+        refresher.warm_sweep()
+        self.assertEqual(seen, ["first"])
+
+    def test_start_never_blocks_on_a_slow_upstream(self):
+        def slow():
+            time.sleep(0.4)
+            return {"ok": True}
+
+        accounts = [self._account(uid, None, fetch=slow)
+                    for uid in ("slow-a", "slow-b", "slow-c")]
+        _, pool = self._pool_with(accounts)
+        refresher = wb_accounts.CreditsRefresher(pool, warm_gap=0)
+        started = time.time()
+        refresher.start()
+        elapsed = time.time() - started
+        try:
+            self.assertLess(elapsed, 0.2,
+                            "start() 必须立刻返回，不能在启动路径上等上游")
+        finally:
+            refresher.stop()
+            refresher.join(timeout=5)
 
 
 class RefreshCadenceTests(unittest.TestCase):
