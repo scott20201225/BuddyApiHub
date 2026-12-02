@@ -161,8 +161,10 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: dist-raw
+
+      - name: Stage and verify multi-arch artifacts
+        run: node scripts/stage-release-artifacts.js dist-raw dist
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist
